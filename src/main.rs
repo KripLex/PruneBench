@@ -3,6 +3,7 @@ mod adb;
 mod adb_status;
 mod analysis;
 mod app_detail;
+mod appearance;
 mod command;
 mod confirmation;
 mod harmony_ui;
@@ -63,6 +64,14 @@ impl Filter {
             Self::Snapshot => "快照与还原",
         }
     }
+    fn action_width(self) -> Rems {
+        // Third-party rows may show a third button for uninstall.
+        rems(if matches!(self, Self::Smart | Self::System) {
+            8.
+        } else {
+            11.5
+        })
+    }
     fn library(self) -> bool {
         LIBRARY.contains(&self)
     }
@@ -110,6 +119,7 @@ struct Desk {
 }
 impl Desk {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        appearance::install(window, cx);
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、包名或建议   Ctrl+F"));
         let sub = cx.subscribe_in(&search, window, |this, _, event, _, cx| {
@@ -724,21 +734,21 @@ impl Desk {
             .as_ref()
             .map(|b| b.0.display().to_string())
             .unwrap_or_default();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, w, cx| {
             dialog
                 .centered()
-                .width(px(570.))
+                .width(w.rem_size() * 36.)
                 .title("本次会话记录")
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(rems(0.8125))
                         .text_color(cx.theme().muted_foreground)
                         .child(path.clone()),
                 )
                 .child(
                     div()
                         .id("log-list")
-                        .max_h(rems(20.))
+                        .max_h(panels::list_height(w, 12., 20.))
                         .overflow_y_scroll()
                         .children(log.iter().map(|msg| {
                             div()
@@ -939,8 +949,9 @@ impl Desk {
                 v_flex()
                     .mx_5()
                     .my_3()
+                    .when(appearance::compact(cx), |v| v.my_1())
                     .gap_2()
-                    .text_xs()
+                    .text_size(rems(0.8125))
                     .text_color(cx.theme().muted_foreground)
                     .child(h_flex().justify_between().child("可用内存").child(memory))
                     .child(
@@ -1036,7 +1047,11 @@ impl Desk {
         let id = p.id.clone();
         let compact = self.options.compact;
         let off = p.off;
-        let mut buttons = h_flex().w(rems(11.5)).flex_shrink_0().justify_end().gap_2();
+        let mut buttons = h_flex()
+            .w(self.filter.action_width())
+            .flex_shrink_0()
+            .justify_end()
+            .gap_2();
         let app = p.clone();
         buttons = buttons.child(
             Button::new(SharedString::from(format!("adb-detail-{id}")))
@@ -1075,7 +1090,7 @@ impl Desk {
                     Button::new(SharedString::from(format!("remove-{id}")))
                         .small()
                         .ghost()
-                        .text_color(cx.theme().danger)
+                        .text_color(appearance::danger(cx))
                         .label("卸载")
                         .accessibility_label(format!("卸载{}", p.title()))
                         .disabled(self.busy || !self.checked.is_empty())
@@ -1095,7 +1110,7 @@ impl Desk {
             } else {
                 "仅查看"
             };
-            buttons = buttons.child(div().text_xs().text_color(muted).child(why));
+            buttons = buttons.child(div().text_size(rems(0.8125)).text_color(muted).child(why));
         }
         let meta = if p.name.is_empty() {
             if p.version.is_empty() {
@@ -1146,7 +1161,7 @@ impl Desk {
                     .when(smart, |e| {
                         e.child(
                             div()
-                                .text_xs()
+                                .text_size(rems(0.8125))
                                 .text_color(if self.suggest(p) {
                                     workspace::accent(cx)
                                 } else {
@@ -1170,7 +1185,7 @@ impl Desk {
                     .when(!smart && p.batch > 0, |e| {
                         e.child(
                             div()
-                                .text_xs()
+                                .text_size(rems(0.8125))
                                 .text_color(muted)
                                 .child(format!("第 {} 批", p.batch)),
                         )
@@ -1191,6 +1206,27 @@ impl Desk {
                     .child(if off { "已停用" } else { "已启用" }),
             )
             .child(buttons)
+    }
+}
+impl Desk {
+    fn shortcut(&mut self, key: workspace::Shortcut, w: &mut Window, cx: &mut Context<Self>) {
+        use workspace::Shortcut;
+        if self.busy {
+            return;
+        }
+        match key {
+            Shortcut::Refresh => self.refresh(None, cx),
+            Shortcut::Archive(batches) => self.open_archive(batches, w, cx),
+            Shortcut::Select if self.filter != Filter::Snapshot && self.data.is_some() => {
+                self.checked.extend(self.selectable());
+                self.refilter(false, cx);
+            }
+            Shortcut::Clear if !self.checked.is_empty() => {
+                self.checked.clear();
+                self.refilter(false, cx);
+            }
+            _ => {}
+        }
     }
 }
 impl Render for Desk {
@@ -1222,6 +1258,7 @@ impl Render for Desk {
             Button::new("refresh")
                 .outline()
                 .icon(IconName::RefreshCw)
+                .tooltip("刷新当前页面  F5")
                 .label("刷新")
                 .loading(self.busy)
                 .disabled(self.busy)
@@ -1253,7 +1290,7 @@ impl Render for Desk {
             .flex_shrink_0()
             .bg(cx.theme().muted)
             .text_color(muted)
-            .text_xs()
+            .text_size(rems(0.8125))
             .child(self.check_header(cx))
             .child(self.options.heading(self.busy, cx, Self::set_options))
             .child(div().w(rems(5.5)).child(if self.filter == Filter::Smart {
@@ -1262,7 +1299,12 @@ impl Render for Desk {
                 "类型"
             }))
             .child(div().w(rems(5.5)).child("状态"))
-            .child(div().w(rems(11.5)).text_right().child("操作"));
+            .child(
+                div()
+                    .w(self.filter.action_width())
+                    .text_right()
+                    .child("操作"),
+            );
         let body = if snapshot {
             self.snapshot_page(cx)
         } else if self.indices.is_empty() {
@@ -1315,16 +1357,8 @@ impl Render for Desk {
             &self.focus,
             (!snapshot && self.data.is_some() && !self.batch_running).then_some(&self.search),
             cx,
+            Self::shortcut,
         )
-        .when(!self.busy && !self.checked.is_empty(), |el| {
-            el.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-                if ev.keystroke.key == "escape" && !w.has_active_dialog(cx) {
-                    cx.stop_propagation();
-                    this.checked.clear();
-                    this.refilter(false, cx);
-                }
-            }))
-        })
         .on_drop(cx.listener(Self::drop_apk))
         .child(self.sidebar(cx))
         .child(
@@ -1369,18 +1403,17 @@ fn main() {
                 Some("Workspace"),
             )]);
             gpui_kit::component::set_locale("zh-CN");
-            Theme::update(cx, |t| t.font_family = "Microsoft YaHei UI".into());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit()
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(1110.), px(760.)), cx);
+            let bounds = appearance::bounds(cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(950.), px(655.))),
+                    window_min_size: Some(appearance::minimum(bounds.size)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("DroidDesk · Android 与 HarmonyOS 应用管理".into()),
                         ..Default::default()

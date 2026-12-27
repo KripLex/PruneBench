@@ -11,6 +11,7 @@ impl Desk {
         if self.busy || (self.filter == filter && filter != Filter::Review) {
             return;
         }
+        window.focus(&self.focus, cx);
         if !self.filter.library() || !filter.library() {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -43,7 +44,8 @@ impl Desk {
                 .accessibility_label(format!("选择 {id}"))
                 .checked(self.checked.contains(&id))
                 .disabled(self.busy || !self.markable(p))
-                .on_change(cx.listener(move |this, value: &bool, _, cx| {
+                .on_change(cx.listener(move |this, value: &bool, w, cx| {
+                    w.focus(&this.focus, cx);
                     if *value {
                         this.checked.insert(id.clone());
                     } else {
@@ -60,11 +62,12 @@ impl Desk {
         div().w_8().flex_shrink_0().child(
             Checkbox::new("mark-visible")
                 .accessibility_label("全选筛选结果中可操作的应用")
-                .tooltip("全选筛选结果中可操作的应用")
+                .tooltip("全选筛选结果中可操作的应用  Ctrl+A")
                 .checked(n > 0 && count == n)
                 .indeterminate(count > 0 && count < n)
                 .disabled(self.busy || n == 0)
-                .on_change(cx.listener(|this, _, _, cx| {
+                .on_change(cx.listener(|this, _, w, cx| {
+                    w.focus(&this.focus, cx);
                     let visible = this.selectable();
                     workspace::toggle_visible(&mut this.checked, visible);
                     this.refilter(false, cx);

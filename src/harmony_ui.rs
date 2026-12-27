@@ -668,6 +668,7 @@ impl Harmony {
         {
             return;
         }
+        w.focus(&self.focus, cx);
         if !self.scope.library() || !scope.library() {
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
         }
@@ -875,7 +876,7 @@ impl Harmony {
                     .py_3()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .text_xs()
+                    .text_size(rems(0.8125))
                     .text_color(cx.theme().muted_foreground)
                     .child("读取恢复清单会打开手机设置，请保持手机解锁。"),
             )
@@ -997,7 +998,7 @@ impl Harmony {
                         let risk = self.facts.assess(b, self.scene).risk;
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(rems(0.8125))
                                 .text_color(workspace::risk_color(risk, cx))
                                 .child(risk.text()),
                         )
@@ -1065,9 +1066,42 @@ impl Harmony {
                     })),
             );
         } else {
-            controls = controls.child(div().text_xs().text_color(muted).child("只读"));
+            controls = controls.child(
+                div()
+                    .text_size(rems(0.8125))
+                    .text_color(muted)
+                    .child("只读"),
+            );
         }
         row.child(controls).into_any_element()
+    }
+}
+impl Harmony {
+    fn refresh_page(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.scope == Scope::Recoverable {
+            self.read_recovery(cx);
+        } else {
+            self.refresh(self.target.as_ref().map(|t| t.serial.clone()), false, w, cx);
+        }
+    }
+    fn shortcut(&mut self, key: workspace::Shortcut, w: &mut Window, cx: &mut Context<Self>) {
+        use workspace::Shortcut;
+        if self.busy || self.scanning {
+            return;
+        }
+        match key {
+            Shortcut::Refresh => self.refresh_page(w, cx),
+            Shortcut::Archive(batches) => self.show_archive(batches, w, cx),
+            Shortcut::Select if self.scope.has_batch() && self.target.is_some() => {
+                self.checked.extend(self.eligible_ids());
+                self.filter(false, cx);
+            }
+            Shortcut::Clear if !self.checked.is_empty() => {
+                self.checked.clear();
+                self.filter(false, cx);
+            }
+            _ => {}
+        }
     }
 }
 impl Render for Harmony {
@@ -1092,6 +1126,7 @@ impl Render for Harmony {
             Button::new("hdc-refresh")
                 .outline()
                 .icon(IconName::RefreshCw)
+                .tooltip("刷新当前页面  F5")
                 .label(if self.error && self.target.is_none() {
                     "重新扫描"
                 } else if self.scope == Scope::Recoverable {
@@ -1101,13 +1136,7 @@ impl Render for Harmony {
                 })
                 .loading(self.scanning)
                 .disabled(self.scanning || self.busy)
-                .on_click(cx.listener(|this, _, w, cx| {
-                    if this.scope == Scope::Recoverable {
-                        this.read_recovery(cx)
-                    } else {
-                        this.refresh(this.target.as_ref().map(|t| t.serial.clone()), false, w, cx)
-                    }
-                })),
+                .on_click(cx.listener(|this, _, w, cx| this.refresh_page(w, cx))),
         )
         .when(!snapshot && self.target.is_some(), |v| {
             v.child(
@@ -1126,7 +1155,7 @@ impl Render for Harmony {
             .flex_shrink_0()
             .bg(cx.theme().muted)
             .text_color(muted)
-            .text_xs()
+            .text_size(rems(0.8125))
             .when(self.scope.has_batch(), |header| {
                 header.child(self.check_all(cx))
             })
@@ -1225,16 +1254,8 @@ impl Render for Harmony {
             &self.focus,
             (!snapshot && self.target.is_some() && !self.busy).then_some(&self.search),
             cx,
+            Self::shortcut,
         )
-        .when(!self.busy && !self.checked.is_empty(), |el| {
-            el.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-                if ev.keystroke.key == "escape" && !w.has_active_dialog(cx) {
-                    cx.stop_propagation();
-                    this.checked.clear();
-                    this.filter(false, cx);
-                }
-            }))
-        })
         .child(self.sidebar(cx))
         .child(
             v_flex()

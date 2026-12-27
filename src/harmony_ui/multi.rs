@@ -166,7 +166,8 @@ impl Harmony {
                 .disabled(
                     self.busy || self.scanning || self.target.is_none() || !self.selectable(b),
                 )
-                .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                .on_change(cx.listener(move |this, checked: &bool, w, cx| {
+                    w.focus(&this.focus, cx);
                     if this.busy || this.scanning {
                         return;
                     }
@@ -188,11 +189,12 @@ impl Harmony {
         div().w_6().flex_shrink_0().child(
             Checkbox::new("hdc-check-all")
                 .accessibility_label("全选筛选结果中可操作的应用")
-                .tooltip("全选筛选结果中可操作的应用")
+                .tooltip("全选筛选结果中可操作的应用  Ctrl+A")
                 .checked(total > 0 && count == total)
                 .indeterminate(count > 0 && count < total)
                 .disabled(self.busy || self.scanning || self.target.is_none() || total == 0)
-                .on_change(cx.listener(|this, _, _, cx| {
+                .on_change(cx.listener(|this, _, w, cx| {
+                    w.focus(&this.focus, cx);
                     if this.busy || this.scanning {
                         return;
                     }

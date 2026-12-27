@@ -30,9 +30,9 @@ pub(super) struct Options {
 impl Options {
     pub fn height(self, smart: bool) -> Rems {
         rems(match (smart, self.compact) {
-            (true, false) => 4.75,
-            (_, true) => 3.125,
-            _ => 3.875,
+            (true, false) => 5.,
+            (_, true) => 3.25,
+            _ => 4.,
         })
     }
 
@@ -178,7 +178,7 @@ pub(super) fn identity(name: &str, package: &str, extra: Option<String>, cx: &Ap
     v_flex()
         .flex_1()
         .min_w_0()
-        .gap(px(2.))
+        .gap(rems(0.125))
         .child(
             div()
                 .truncate()

@@ -1,40 +1,63 @@
 //! Shared desktop layout. The two views own their selections and device commands.
 use super::*;
 use gpui_kit::assets::IconName as Glyph;
-use gpui_kit::component::Colorize;
 
 actions!(workspace, [FindApp]);
 
 pub(super) fn accent(cx: &App) -> Hsla {
-    let info = cx.theme().info;
-    if cx.theme().is_dark() {
-        info.lighten(0.25)
-    } else {
-        info.darken(0.38)
-    }
+    cx.theme().info
 }
 
 pub(super) fn risk_color(risk: Risk, cx: &App) -> Hsla {
     let t = cx.theme();
-    let color = match risk {
+    match risk {
         Risk::Low => t.success,
-        Risk::Optional => return accent(cx),
+        Risk::Optional => accent(cx),
         Risk::Medium => t.warning,
-        Risk::High => t.danger,
-        Risk::Unknown => return t.muted_foreground,
-    };
-    if t.is_dark() {
-        color.lighten(0.18)
-    } else {
-        color.darken(0.3)
+        Risk::High => appearance::danger(cx),
+        Risk::Unknown => t.muted_foreground,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Shortcut {
+    Refresh,
+    Select,
+    Clear,
+    Archive(bool),
+    Settings,
+    Zoom(i8),
+    LeaveSearch,
+}
+
+fn shortcut(key: &str, m: Modifiers, editing: bool) -> Option<Shortcut> {
+    use Shortcut::*;
+    if m.alt || m.platform || m.function {
+        return None;
+    }
+    Some(match (m.control, m.shift, key) {
+        (false, false, "f5") => Refresh,
+        (false, false, "escape") if editing => LeaveSearch,
+        (false, false, "escape") => Clear,
+        (true, false, "a") if !editing => Select,
+        (true, false, "h") => Archive(false),
+        (true, false, "b") => Archive(true),
+        (true, false, ",") => Settings,
+        (true, _, "=" | "+") => Zoom(10),
+        (true, false, "-") => Zoom(-10),
+        (true, false, "0") => Zoom(0),
+        _ => return None,
+    })
 }
 
 pub(super) fn shell<T: 'static>(
     focus: &FocusHandle,
     search: Option<&Entity<InputState>>,
     cx: &Context<T>,
+    handle: fn(&mut T, Shortcut, &mut Window, &mut Context<T>),
 ) -> Div {
+    let input = search.cloned();
+    let root = focus.clone();
     let search = search.cloned();
     h_flex()
         .items_stretch()
@@ -44,7 +67,28 @@ pub(super) fn shell<T: 'static>(
         .text_color(cx.theme().foreground)
         .track_focus(focus)
         .key_context("Workspace")
+        .capture_key_down(cx.listener(move |view, ev: &KeyDownEvent, w, cx| {
+            if w.has_active_dialog(cx) {
+                return;
+            }
+            let editing = input
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(w));
+            let Some(command) = shortcut(&ev.keystroke.key, ev.keystroke.modifiers, editing) else {
+                return;
+            };
+            cx.stop_propagation();
+            match command {
+                Shortcut::Settings => appearance::open(w, cx),
+                Shortcut::Zoom(step) => appearance::zoom(step, w, cx),
+                Shortcut::LeaveSearch => w.focus(&root, cx),
+                command => handle(view, command, w, cx),
+            }
+        }))
         .on_action(move |_: &FindApp, w, cx| {
+            if w.has_active_dialog(cx) {
+                return;
+            }
             if let Some(input) = &search {
                 input.update(cx, |s, cx| s.focus(w, cx));
             }
@@ -79,8 +123,9 @@ pub(super) fn sidebar(hdc: bool, switch: Button, cx: &App) -> Div {
         .child(
             h_flex()
                 .h_16()
-                .px_5()
-                .gap_3()
+                .pl_5()
+                .pr_3()
+                .gap_2()
                 .flex_shrink_0()
                 .child(
                     h_flex()
@@ -94,8 +139,17 @@ pub(super) fn sidebar(hdc: bool, switch: Button, cx: &App) -> Div {
                 .child(
                     div()
                         .text_xl()
+                        .flex_1()
                         .font_weight(FontWeight::BOLD)
                         .child("DroidDesk"),
+                )
+                .child(
+                    Button::new("appearance")
+                        .ghost()
+                        .icon(Glyph::Settings)
+                        .accessibility_label("外观与快捷键")
+                        .tooltip("外观与快捷键  Ctrl+,")
+                        .on_click(|_, w, cx| appearance::open(w, cx)),
                 ),
         )
         .child(
@@ -181,14 +235,14 @@ pub(super) fn device(
                         .child(
                             div()
                                 .truncate()
-                                .text_xs()
+                                .text_size(rems(0.8125))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(detail),
                         )
                         .child(
                             div()
                                 .truncate()
-                                .text_xs()
+                                .text_size(rems(0.8125))
                                 .text_color(if selected {
                                     accent(cx)
                                 } else {
@@ -230,14 +284,17 @@ pub(super) fn navigation(cx: &App) -> Stateful<Div> {
         .px_3()
         .pb_3()
         .gap_1()
+        .when(appearance::compact(cx), |v| v.pb_1().gap_0())
 }
 
 pub(super) fn section(name: &'static str, cx: &App) -> Div {
     div()
         .px_2()
-        .pt_3()
+        .pt_4()
         .pb_1()
-        .text_xs()
+        .when(appearance::compact(cx), |v| v.pt_2().pb_0())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(rems(0.8125))
         .flex_shrink_0()
         .text_color(cx.theme().muted_foreground)
         .child(name)
@@ -263,6 +320,7 @@ pub(super) fn destination(
         .ghost()
         .w_full()
         .h_8()
+        .when(appearance::compact(cx), |v| v.h(rems(1.75)))
         .flex_shrink_0()
         .aria_selected(active)
         .accessibility_label(
@@ -286,7 +344,7 @@ pub(super) fn destination(
                 .when_some(count, |v, count| {
                     v.child(
                         div()
-                            .text_xs()
+                            .text_size(rems(0.8125))
                             .text_color(if active {
                                 fg
                             } else {
@@ -302,6 +360,7 @@ pub(super) fn archives(history: Button, results: Button, cx: &App) -> Div {
     v_flex()
         .flex_shrink_0()
         .gap_1()
+        .when(appearance::compact(cx), |v| v.gap_0())
         .child(section("记录", cx))
         .child(history)
         .child(results)
@@ -337,7 +396,7 @@ pub(super) fn header(
         .child(div().flex_1())
         .when_some(search, |v, (input, _, disabled)| {
             v.child(
-                div().w(rems(21.)).min_w_0().child(
+                div().w(rems(21.)).flex_shrink(1.).min_w_0().child(
                     Input::new(input)
                         .disabled(disabled)
                         .prefix(Icon::new(IconName::Search).small().text_color(muted))
@@ -403,7 +462,9 @@ pub(super) fn selected_toggle(active: bool, busy: bool, cx: &App) -> Button {
 pub(super) fn batch_bar(cx: &App) -> Div {
     h_flex()
         .px_5()
-        .h_10()
+        .min_h_10()
+        .py_1()
+        .flex_wrap()
         .gap_2()
         .flex_shrink_0()
         .border_t_1()
@@ -474,9 +535,9 @@ pub(super) fn footer(status: &str, error: bool, cx: &App) -> Div {
         .gap_2()
         .border_t_1()
         .border_color(cx.theme().border)
-        .text_xs()
+        .text_size(rems(0.8125))
         .text_color(if error {
-            cx.theme().danger
+            appearance::danger(cx)
         } else {
             cx.theme().muted_foreground
         })
@@ -579,7 +640,7 @@ pub(super) fn snapshot(
                         .child(
                             h_flex().pt_2().gap_3().child(action).child(
                                 div()
-                                    .text_xs()
+                                    .text_size(rems(0.8125))
                                     .text_color(t.muted_foreground)
                                     .child("先重新扫描并预览差异，确认后才会执行。"),
                             ),
@@ -590,7 +651,59 @@ pub(super) fn snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, toggle_visible};
+    use super::{BTreeSet, Modifiers, Shortcut, shortcut, toggle_visible};
+    #[test]
+    fn list_keys_respect_text_focus_and_modifiers() {
+        use Shortcut::*;
+        let plain = Modifiers::default();
+        let ctrl = Modifiers {
+            control: true,
+            ..plain
+        };
+        assert_eq!(shortcut("a", ctrl, true), None);
+        assert_eq!(shortcut("a", ctrl, false), Some(Select));
+        assert_eq!(shortcut("escape", plain, true), Some(LeaveSearch));
+        assert_eq!(shortcut("escape", plain, false), Some(Clear));
+        assert_eq!(shortcut("f5", plain, true), Some(Refresh));
+        for key in ["a", "h", "b", ",", "-", "0", "="] {
+            assert_eq!(shortcut(key, plain, false), None);
+            assert_eq!(shortcut(key, Modifiers { alt: true, ..ctrl }, false), None);
+            assert_eq!(
+                shortcut(
+                    key,
+                    Modifiers {
+                        platform: true,
+                        ..ctrl
+                    },
+                    false
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_bindings_handle_both_plus_and_equals() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        for (key, step) in [("=", 10), ("+", 10), ("-", -10), ("0", 0)] {
+            assert_eq!(shortcut(key, ctrl, false), Some(Shortcut::Zoom(step)));
+        }
+        assert_eq!(
+            shortcut(
+                "+",
+                Modifiers {
+                    shift: true,
+                    ..ctrl
+                },
+                true
+            ),
+            Some(Shortcut::Zoom(10))
+        );
+    }
+
     #[test]
     fn select_all_is_local_to_search_and_does_not_erase_other_choices() {
         let mut checked = BTreeSet::from(["compass".to_owned()]);

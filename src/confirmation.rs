@@ -538,10 +538,15 @@ impl Batch {
                     .child(div().text_xs().child(self.summary())),
             )
             .when(!self.unverified.is_empty(), |v| {
-                v.child(div().text_sm().text_color(cx.theme().danger).child(format!(
-                    "{} 项版本未核实，已列在清单末尾。请刷新后重新核对。",
-                    self.unverified.len()
-                )))
+                v.child(
+                    div()
+                        .text_sm()
+                        .text_color(appearance::danger(cx))
+                        .child(format!(
+                            "{} 项版本未核实，已列在清单末尾。请刷新后重新核对。",
+                            self.unverified.len()
+                        )),
+                )
             })
             .child(v_flex().child(heading).child(list))
             .child(notice(&self.notice, self.effect, cx))

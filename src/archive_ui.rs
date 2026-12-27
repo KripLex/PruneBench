@@ -533,7 +533,7 @@ impl Render for Viewer {
                 let Some(report) = matching.get(self.batch) else {
                     return body
                         .when(!notice.is_empty(), |v| {
-                            v.child(div().text_color(cx.theme().danger).child(notice))
+                            v.child(div().text_color(appearance::danger(cx)).child(notice))
                         })
                         .child(
                             v_flex()
@@ -726,7 +726,7 @@ impl Render for Viewer {
             let color = if journal.warning.is_empty() {
                 muted
             } else {
-                cx.theme().danger
+                appearance::danger(cx)
             };
             v.child(div().text_xs().text_color(color).child(notice))
         })
