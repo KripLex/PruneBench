@@ -167,7 +167,16 @@ impl Profile {
             }
             Action::Install(..) => {}
         }
-        Ok(())
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path.with_extension("jsonl"))
+            .map_err(|e| format!("操作记录写入失败。{e}"))?;
+        let entry = serde_json::json!({
+            "unix_time":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "operation":op.label(),"package":op.id()
+        });
+        writeln!(log, "{entry}").map_err(|e| format!("操作记录写入失败。{e}"))
     }
     pub(crate) fn keep(&mut self, ids: &[String]) -> Outcome<()> {
         let mut next = self.clone();
@@ -279,6 +288,7 @@ mod tests {
                 system: true,
                 off: true,
                 version: "1".into(),
+                allowed: true,
             })
         }
         snap.apps.push(Package {
@@ -288,6 +298,7 @@ mod tests {
             system: true,
             off: true,
             version: "".into(),
+            allowed: false,
         });
         (dev, snap)
     }
@@ -438,5 +449,12 @@ mod tests {
         run.user -= 1;
         assert!(run.step(calendar).verified);
         assert_eq!(run.profile.count(), 0);
+        assert_eq!(
+            fs::read_to_string(run.profile.path.with_extension("jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            5
+        );
     }
 }

@@ -14,9 +14,10 @@ impl Desk {
         self.checked.clear();
         self.filter = filter;
         self.group = 0;
+        self.only_suggested = false;
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.refilter(true, cx);
-        if filter == Filter::Review {
+        if matches!(filter, Filter::Review | Filter::Smart) {
             self.refresh(None, cx);
         }
     }
@@ -25,7 +26,7 @@ impl Desk {
         self.indices
             .iter()
             .filter_map(|&i| self.apps().get(i))
-            .filter(|p| p.can_change() && adb::valid_package(&p.id))
+            .filter(|p| self.markable(p))
             .map(|p| p.id.clone())
             .collect()
     }
@@ -47,7 +48,7 @@ impl Desk {
             Checkbox::new(SharedString::from(format!("mark-{id}")))
                 .accessibility_label(format!("选择 {id}"))
                 .checked(self.checked.contains(&id))
-                .disabled(self.busy || !p.can_change() || !adb::valid_package(&id))
+                .disabled(self.busy || !self.markable(p))
                 .on_change(cx.listener(move |this, value: &bool, _, cx| {
                     if *value {
                         this.checked.insert(id.clone());
@@ -307,12 +308,7 @@ impl Desk {
         if self.busy || ids.is_empty() || self.planned(mode) != ids {
             return;
         }
-        let (Some(device), Some(s), Some(bridge), Some(mut profile)) = (
-            self.selected.clone(),
-            self.data.as_ref(),
-            self.bridge.clone(),
-            self.profile.clone(),
-        ) else {
+        let Some(mut profile) = self.profile.clone() else {
             return;
         };
         if mode == Mode::Keep {
@@ -339,6 +335,24 @@ impl Desk {
             .detach();
             return;
         }
+        self.dispatch_batch(mode, ids, BTreeSet::new(), false, cx);
+    }
+    pub(super) fn dispatch_batch(
+        &mut self,
+        mode: Mode,
+        ids: Vec<String>,
+        disable: BTreeSet<String>,
+        rollback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(device), Some(s), Some(bridge), Some(profile)) = (
+            self.selected.clone(),
+            self.data.as_ref(),
+            self.bridge.clone(),
+            self.profile.clone(),
+        ) else {
+            return;
+        };
         let mut run = batch::Run {
             bridge,
             device,
@@ -358,12 +372,20 @@ impl Desk {
             let mut lines = Vec::new();
             let mut halted = false;
             for (i, id) in ids.into_iter().enumerate() {
+                if rollback {
+                    run.mode = if disable.contains(&id) {
+                        Mode::Disable
+                    } else {
+                        Mode::Restore
+                    };
+                }
+                let verb = run.mode.label();
                 let label = catalog::describe(&id).0;
                 let go = weak
                     .update(cx, |view, cx| {
                         view.status = format!(
                             "正在{}  {}/{}    {}",
-                            mode.label(),
+                            verb,
                             i + 1,
                             total,
                             if label.is_empty() { &id } else { label }
@@ -406,7 +428,11 @@ impl Desk {
             let remaining = total - done - failures;
             let summary = format!(
                 "批量{}    已完成 {done}    未通过 {failures}    未执行 {remaining}",
-                mode.label()
+                if rollback {
+                    "还原快照"
+                } else {
+                    mode.label()
+                }
             );
             weak.update(cx, |view, cx| {
                 view.batch_running = false;

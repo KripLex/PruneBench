@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 mod adb;
+mod analysis;
+mod smart_ui;
+use analysis::{Facts, Original, Risk, assess};
 mod apk;
 mod batch;
 mod batch_ui;
@@ -24,6 +27,7 @@ use gpui_kit::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
+    Smart,
     All,
     User,
     System,
@@ -31,7 +35,8 @@ enum Filter {
     Groups,
     Review,
 }
-const FILTERS: [Filter; 6] = [
+const FILTERS: [Filter; 7] = [
+    Filter::Smart,
     Filter::All,
     Filter::User,
     Filter::System,
@@ -42,6 +47,7 @@ const FILTERS: [Filter; 6] = [
 impl Filter {
     fn label(self) -> &'static str {
         match self {
+            Self::Smart => "智能精简",
             Self::All => "全部应用",
             Self::User => "第三方应用",
             Self::System => "系统应用",
@@ -52,6 +58,7 @@ impl Filter {
     }
     fn icon(self) -> IconName {
         match self {
+            Self::Smart => IconName::ChartPie,
             Self::All => IconName::LayoutDashboard,
             Self::User => IconName::User,
             Self::System => IconName::Cpu,
@@ -62,7 +69,7 @@ impl Filter {
     }
     fn matches(self, p: &Package) -> bool {
         match self {
-            Self::All => true,
+            Self::Smart | Self::All => true,
             Self::User => !p.system,
             Self::System => p.system,
             Self::Off => p.off,
@@ -77,6 +84,10 @@ struct Desk {
     selected: Option<Device>,
     data: Option<Snapshot>,
     filter: Filter,
+    scene: usize,
+    facts: Facts,
+    original: Option<Original>,
+    only_suggested: bool,
     group: u8,
     profile: Option<Profile>,
     checked: BTreeSet<String>,
@@ -104,7 +115,11 @@ impl Desk {
             devices: vec![],
             selected: None,
             data: None,
-            filter: Filter::All,
+            filter: Filter::Smart,
+            scene: 1,
+            facts: Facts::default(),
+            original: None,
+            only_suggested: false,
             group: 0,
             profile: None,
             checked: BTreeSet::new(),
@@ -133,6 +148,7 @@ impl Desk {
             .enumerate()
             .filter(|(_, p)| {
                 self.filter.matches(p)
+                    && (self.filter != Filter::Smart || !self.only_suggested || self.suggest(p))
                     && (self.filter != Filter::Groups || self.group == 0 || self.group == p.batch)
                     && (self.filter != Filter::Review
                         || self
@@ -146,6 +162,20 @@ impl Desk {
             })
             .map(|(i, _)| i)
             .collect();
+        if self.filter == Filter::Smart
+            && let Some(s) = &self.data
+        {
+            self.indices.sort_by_key(|&i| {
+                let p = &s.apps[i];
+                let hint = assess(p, &self.facts, self.scene);
+                (
+                    p.off,
+                    std::cmp::Reverse(hint.priority),
+                    hint.risk,
+                    std::cmp::Reverse(self.facts.pss_kib.get(&p.id).copied().unwrap_or(0)),
+                )
+            });
+        }
         if matches!(self.filter, Filter::Groups | Filter::Review)
             && let Some(snap) = &self.data
         {
@@ -226,12 +256,20 @@ impl Desk {
             let result = current
                 .as_ref()
                 .map(|dev| {
-                    if checking {
-                        bridge.ensure_ready(dev)?;
-                    }
+                    bridge.ensure_ready(dev)?;
                     let snap = bridge.scan(dev)?;
+                    let facts = bridge.facts(dev, &snap);
+                    if bridge.shell(dev, &["am", "get-current-user"])? != snap.user.to_string() {
+                        return Err("当前用户已切换，请刷新。".to_string());
+                    }
+                    let dir = std::path::PathBuf::from(
+                        std::env::var_os("LOCALAPPDATA").ok_or("本机应用目录不可用")?,
+                    )
+                    .join("DroidDesk")
+                    .join("snapshots");
+                    let original = Original::load(&dir, dev, &snap, &facts)?;
                     let profile = Profile::open(dev, &snap, &bridge.boot_id(dev), checking);
-                    Ok::<_, String>((snap, profile))
+                    Ok::<_, String>((snap, profile, facts, original))
                 })
                 .transpose();
             Ok::<_, String>((list, current, result))
@@ -241,6 +279,8 @@ impl Desk {
             weak.update(cx, move |this, cx| {
                 this.data = None;
                 this.profile = None;
+                this.original = None;
+                this.facts = Facts::default();
                 this.selected = None;
                 this.devices.clear();
                 match outcome {
@@ -250,7 +290,9 @@ impl Desk {
                         this.selected = current;
                         match result {
                             Err(msg) => this.finish(msg, true, cx),
-                            Ok(Some((data, profile))) => {
+                            Ok(Some((data, profile, facts, original))) => {
+                                this.original = Some(original);
+                                this.facts = facts;
                                 let n = data.apps.len();
                                 this.data = Some(data);
                                 match profile {
@@ -678,14 +720,20 @@ impl Desk {
                     .pt_1()
                     .text_xs()
                     .text_color(muted)
-                    .child(format!("Android API {}    /    用户 {}", s.api, s.user)),
+                    .truncate()
+                    .child(format!(
+                        "{}   API {}   用户 {}",
+                        s.brand.to_uppercase(),
+                        s.api,
+                        s.user
+                    )),
             );
         }
         let mut filters = v_flex()
             .gap_1()
             .px_3()
-            .mt_5()
-            .pt_4()
+            .mt_3()
+            .pt_2()
             .border_t_1()
             .border_color(border)
             .child(
@@ -712,7 +760,7 @@ impl Desk {
                     .disabled(self.busy)
                     .ghost()
                     .w_full()
-                    .h_10()
+                    .h_9()
                     .accessibility_label(f.label())
                     .aria_selected(chosen)
                     .when(chosen, |b| b.bg(info.opacity(0.11)))
@@ -803,6 +851,15 @@ impl Desk {
     }
     fn row(&self, p: &Package, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
+        let smart = self.filter == Filter::Smart;
+        let hint = assess(p, &self.facts, self.scene);
+        let risk_color = match hint.risk {
+            Risk::Low => cx.theme().success,
+            Risk::Optional => cx.theme().info,
+            Risk::Medium => cx.theme().warning,
+            Risk::High => cx.theme().danger,
+            Risk::Unknown => muted,
+        };
         let color = if p.off {
             muted
         } else if p.batch > 0 {
@@ -818,7 +875,10 @@ impl Desk {
         let id_copy = id.clone();
         let off = p.off;
         let mut buttons = h_flex().w(rems(11.5)).flex_shrink_0().justify_end().gap_1();
-        if p.can_change() {
+        if p.can_change()
+            && (p.off || !self.facts.protected.contains(&id))
+            && (!smart || p.off || self.suggest(p))
+        {
             let act = if off {
                 Operation::Enable(id.clone())
             } else {
@@ -832,7 +892,7 @@ impl Desk {
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, w, cx| this.confirm(act.clone(), w, cx))),
             );
-            if !p.system {
+            if !p.system && !smart {
                 let act = Operation::Uninstall(id.clone());
                 buttons = buttons.child(
                     Button::new(SharedString::from(format!("remove-{id}")))
@@ -847,7 +907,15 @@ impl Desk {
                 );
             }
         } else {
-            buttons = buttons.child(div().text_xs().text_color(muted).child("系统保护"));
+            buttons = buttons.child(div().text_xs().text_color(muted).child(if smart {
+                if hint.risk == Risk::Medium {
+                    "谨慎保留"
+                } else {
+                    "建议保留"
+                }
+            } else {
+                "系统保护"
+            }));
         }
         let meta = if p.name.is_empty() {
             if p.version.is_empty() {
@@ -872,7 +940,7 @@ impl Desk {
         h_flex()
             .id(SharedString::from(format!("row-{id}")))
             .w_full()
-            .h(rems(4.25))
+            .h(rems(if smart { 5.5 } else { 4.25 }))
             .px_5()
             .border_b_1()
             .border_color(cx.theme().border)
@@ -906,7 +974,16 @@ impl Desk {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(p.title().to_owned()),
                             )
-                            .child(div().text_xs().text_color(muted).truncate().child(meta)),
+                            .child(div().text_xs().text_color(muted).truncate().child(meta))
+                            .when(smart, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(muted)
+                                        .child(format!("{}  ·  {}", hint.activity, hint.reason)),
+                                )
+                            }),
                     )
                     .child(
                         Button::new(SharedString::from(format!("copy-{id}")))
@@ -928,7 +1005,15 @@ impl Desk {
                     .w(rems(5.5))
                     .flex_shrink_0()
                     .text_sm()
-                    .child(kind)
+                    .child(
+                        div()
+                            .text_color(if smart {
+                                risk_color
+                            } else {
+                                cx.theme().foreground
+                            })
+                            .child(if smart { hint.risk.text() } else { kind }),
+                    )
                     .when(p.batch > 0, |e| {
                         e.child(
                             div()
@@ -972,6 +1057,19 @@ impl Render for Desk {
                     .child(self.filter.label()),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("baseline")
+                    .outline()
+                    .icon(IconName::Undo)
+                    .label("还原快照")
+                    .disabled(
+                        self.busy
+                            || self.original.is_none()
+                            || self.data.is_none()
+                            || self.profile.is_none(),
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.preview_original(w, cx))),
+            )
             .child(
                 Button::new("refresh")
                     .outline()
@@ -1018,7 +1116,11 @@ impl Render for Desk {
             .text_xs()
             .child(self.check_header(cx))
             .child(div().flex_1().child("应用 / 包名"))
-            .child(div().w(rems(5.5)).child("类型"))
+            .child(div().w(rems(5.5)).child(if self.filter == Filter::Smart {
+                "风险"
+            } else {
+                "类型"
+            }))
             .child(div().w(rems(5.5)).child("状态"))
             .child(div().w(rems(11.5)).text_right().child("操作"));
         let body = if self.indices.is_empty() {
@@ -1106,6 +1208,9 @@ impl Render for Desk {
                     .min_w_0()
                     .h_full()
                     .child(title)
+                    .when(self.filter == Filter::Smart, |v| {
+                        v.child(self.smart_bar(cx))
+                    })
                     .when(self.filter == Filter::Groups, |v| {
                         v.child(self.group_tabs(cx))
                     })
@@ -1133,13 +1238,13 @@ fn main() {
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(1060.), px(720.)), cx);
+            let bounds = Bounds::centered(None, size(px(1110.), px(760.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(890.), px(610.))),
+                    window_min_size: Some(size(px(950.), px(655.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("DroidDesk · 安卓应用管理  0.2.0".into()),
+                        title: Some("DroidDesk · 安卓应用管理  0.3.0".into()),
                         ..Default::default()
                     }),
                     ..Default::default()

@@ -17,3 +17,7 @@ Desktop.ini
 *.keystore
 .env
 .env.local
+
+# Local distribution and per-device migration records
+/dist/
+/legacy/

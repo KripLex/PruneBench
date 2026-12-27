@@ -40,6 +40,7 @@ pub(crate) struct Package {
     pub(crate) system: bool,
     pub(crate) off: bool,
     pub(crate) version: String,
+    pub(crate) allowed: bool,
 }
 impl Package {
     pub(crate) fn title(&self) -> &str {
@@ -50,13 +51,14 @@ impl Package {
         }
     }
     pub(crate) fn can_change(&self) -> bool {
-        !self.system || self.batch != 0
+        self.allowed
     }
 }
 #[derive(Default, Debug)]
 pub(crate) struct Snapshot {
     pub(crate) apps: Vec<Package>,
     pub(crate) api: String,
+    pub(crate) brand: String,
     pub(crate) model: String,
     pub(crate) memory: Option<(u64, u64)>,
     pub(crate) user: u32,
@@ -258,7 +260,7 @@ impl Bridge {
         c.args(["-s", &device.serial]);
         c
     }
-    fn shell(&self, d: &Device, args: &[&str]) -> Outcome<String> {
+    pub(crate) fn shell(&self, d: &Device, args: &[&str]) -> Outcome<String> {
         let mut c = self.command(d);
         c.arg("shell").args(args);
         run(c, 25)
@@ -285,6 +287,10 @@ impl Bridge {
         let u = user.to_string();
         let q = |args: &[&str]| self.shell(d, args);
         let model = q(&["getprop", "ro.product.model"])?;
+        let mut brand = q(&["getprop", "ro.product.brand"])?.to_ascii_lowercase();
+        if brand.is_empty() {
+            brand = q(&["getprop", "ro.product.manufacturer"])?.to_ascii_lowercase();
+        }
         let api = q(&["getprop", "ro.build.version.sdk"])?;
         let mem = q(&["cat", "/proc/meminfo"]).ok().and_then(|s| memory(&s));
         let listed = q(&["pm", "list", "packages", "--show-versioncode", "--user", &u])
@@ -297,11 +303,20 @@ impl Bridge {
         }
         let mut apps = Vec::with_capacity(listed.len());
         for (id, version) in listed {
-            let (name, batch) = catalog::describe(&id);
+            let (fallback, group) = catalog::describe(&id);
+            let batch = if brand == "huawei" { group } else { 0 };
+            let rule = crate::analysis::rule(&brand, &id);
+            let name = rule
+                .as_ref()
+                .map(|r| r.0)
+                .unwrap_or(if group == 0 { fallback } else { "" });
+            let allowed =
+                !crate::analysis::critical(&id) && (third.contains_key(&id) || rule.is_some());
             apps.push(Package {
                 system: !third.contains_key(&id),
                 off: off.contains_key(&id),
                 name,
+                allowed,
                 batch,
                 id,
                 version,
@@ -312,6 +327,7 @@ impl Bridge {
             apps,
             model,
             api,
+            brand,
             memory: mem,
             user,
         })
@@ -364,6 +380,39 @@ impl Bridge {
                     "-c",
                     "android.intent.category.HOME",
                 ])?;
+                let tts = q(&[
+                    "settings",
+                    "--user",
+                    &u,
+                    "get",
+                    "secure",
+                    "tts_default_synth",
+                ])?;
+                let access = q(&[
+                    "settings",
+                    "--user",
+                    &u,
+                    "get",
+                    "secure",
+                    "enabled_accessibility_services",
+                ])?;
+                let voice = q(&[
+                    "settings",
+                    "--user",
+                    &u,
+                    "get",
+                    "secure",
+                    "voice_interaction_service",
+                ])?;
+                if [tts, access, voice]
+                    .iter()
+                    .any(|v| v.split(':').any(|s| s.split('/').next() == Some(id)))
+                {
+                    return Err("受保护的朗读、辅助功能或语音服务。".into());
+                }
+                if id == BAIDU && !keyboard.contains('/') {
+                    return Err("无法核实备用输入法，已跳过百度输入法。".into());
+                }
                 if keyboard.split('/').next() == Some(id)
                     || home.lines().any(|s| s.split('/').next() == Some(id))
                 {
@@ -450,6 +499,7 @@ mod tests {
             system: false,
             off: false,
             version: "1".into(),
+            allowed: true,
         };
         assert!(check_late_install(false, Some(&app)).is_ok());
         assert!(check_late_install(true, Some(&app)).is_err());

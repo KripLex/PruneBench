@@ -24,6 +24,24 @@ fn main() {
             println!("Success");
         }
         ["shell", "am", "get-current-user"] => println!("10"),
+        ["shell", "getprop", "ro.product.brand"] => println!("HUAWEI"),
+        ["shell", "getprop", "ro.product.manufacturer"] => println!("HUAWEI"),
+        ["shell", "getprop", "ro.build.display.id"] => println!("DEMO_OS"),
+        ["shell", "getprop", "ro.build.version.release"] => println!("12"),
+        ["shell", "settings", "--user", "10", "get", "secure", key]
+            if *key != "default_input_method" =>
+        {
+            println!("null")
+        }
+        ["shell", "ps", "-A", "-o", "NAME"] => {
+            println!("NAME\ncom.huawei.tips:sync\ncom.huawei.gameassistant")
+        }
+        ["shell", "dumpsys", "meminfo"] => {
+            println!("Total PSS by process:\n  28,772K: com.huawei.tips:sync (pid 45)")
+        }
+        ["shell", "dumpsys", "activity", "services"] => {
+            println!("* ServiceRecord{{abcd u10 com.huawei.gameassistant/.Service}}")
+        }
         ["shell", "getprop", "ro.product.model"] => println!("Test Pad"),
         ["shell", "getprop", "sys.boot_completed"] => println!("1"),
         ["shell", "cat", "/proc/sys/kernel/random/boot_id"] => {
