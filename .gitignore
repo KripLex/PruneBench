@@ -1,0 +1,19 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local editors, logs and Windows metadata
+/.idea/
+/.vs/
+/.vscode/
+*.log
+Thumbs.db
+Desktop.ini
+
+# Device-specific configuration and local artifacts
+/profiles/
+*.apk
+*.jks
+*.keystore
+.env
+.env.local

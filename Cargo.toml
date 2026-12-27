@@ -1,0 +1,21 @@
+[package]
+name = "droid-desk"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "=1.0.0"
+wait-timeout = "0.2.1"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+
+tempfile = "3.27.0"
+
+[profile.dev]
+debug = 0
+incremental = false
+strip = "debuginfo"
+
+[profile.dev.package.droid-desk]
+opt-level = 1
+
+
