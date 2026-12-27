@@ -25,12 +25,6 @@ impl Default for Preferences {
 }
 impl Global for Preferences {}
 
-fn directory() -> io::Result<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|dir| std::path::PathBuf::from(dir).join("DroidDesk"))
-        .ok_or_else(|| io::Error::other("找不到本机应用目录"))
-}
-
 impl Preferences {
     fn load(dir: &Path) -> Self {
         let mut prefs: Self = std::fs::read(dir.join("appearance.json"))
@@ -55,7 +49,10 @@ impl Preferences {
         }
         cx.set_global(self);
         apply(w, cx);
-        if directory().and_then(|dir| self.save(&dir)).is_err() {
+        if app_paths::data_dir()
+            .and_then(|dir| self.save(&dir))
+            .is_err()
+        {
             w.push_notification(
                 Notification::error("无法保存外观设置，本次使用仍然有效。"),
                 cx,
@@ -193,7 +190,7 @@ pub(super) fn danger(cx: &App) -> Hsla {
 
 pub(super) fn install(w: &mut Window, cx: &mut Context<Desk>) {
     cx.set_global(
-        directory()
+        app_paths::data_dir()
             .map(|d| Preferences::load(&d))
             .unwrap_or_default(),
     );

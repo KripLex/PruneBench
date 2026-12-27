@@ -5,7 +5,7 @@ pub(crate) mod archive;
 use archive::{Group, Record, Status};
 use std::{
     collections::BTreeSet,
-    env, fs,
+    fs,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -63,8 +63,8 @@ pub(crate) struct Profile {
 }
 impl Profile {
     pub(crate) fn open(device: &Device, snap: &Snapshot, boot: &str, check: bool) -> Outcome<Self> {
-        let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("未找到本机应用数据目录")?)
-            .join("DroidDesk")
+        let root = crate::app_paths::data_dir()
+            .map_err(|err| err.to_string())?
             .join("profiles");
         let mut profile = Self::load_at(&root, device, snap, boot, check)?;
         let first = root

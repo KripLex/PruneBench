@@ -7,7 +7,7 @@ pub(crate) use batches::Position;
 pub(crate) use review::Review;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -266,8 +266,9 @@ impl Store {
         })
     }
     pub fn open(h: &Hdc, t: &Target, apps: &[Bundle], complete: bool) -> Outcome<Self> {
-        let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("本机应用目录不可用。")?)
-            .join("DroidDesk/hdc");
+        let root = crate::app_paths::data_dir()
+            .map_err(|err| err.to_string())?
+            .join("hdc");
         let software = if complete && !Self::directory(&root, t).join("first.json").is_file() {
             h.shell(&t.serial, "param get const.product.software.version")
                 .ok()

@@ -101,9 +101,7 @@ pub(crate) fn valid_package(id: &str) -> bool {
 
 pub(crate) fn find_adb() -> Option<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(p) = env::var_os("DROIDDESK_ADB") {
-        paths.push(p.into());
-    }
+    paths.extend(crate::app_paths::configured_path("ADB"));
     if let Ok(exe) = env::current_exe() {
         paths.push(exe.with_file_name("adb.exe"));
     }

@@ -1,7 +1,11 @@
 [package]
-name = "droid-desk"
+name = "PruneBench"
+description = "剪枝台 PruneBench · Android 与 HarmonyOS 应用管理"
 version = "0.3.0"
 edition = "2024"
+
+[build-dependencies]
+embed-resource = "=3.0.12"
 
 [dependencies]
 jiff = "=0.2.46"
@@ -17,5 +21,5 @@ debug = 0
 incremental = false
 strip = "debuginfo"
 
-[profile.dev.package.droid-desk]
+[profile.dev.package.PruneBench]
 opt-level = 1

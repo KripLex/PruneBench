@@ -254,9 +254,7 @@ fn targets(out: &str) -> Outcome<Vec<String>> {
 impl Hdc {
     pub fn find() -> Outcome<Self> {
         let mut paths = vec![];
-        if let Some(path) = env::var_os("DROIDDESK_HDC") {
-            paths.push(PathBuf::from(path))
-        }
+        paths.extend(crate::app_paths::configured_path("HDC"));
         if let Some(path) = env::var_os("PATH") {
             paths.extend(
                 env::split_paths(&path)
@@ -275,7 +273,7 @@ impl Hdc {
             .find(|p| p.is_absolute() && p.is_file())
             .map(Self)
             .ok_or(
-                "找不到 hdc.exe，请将 DevEco Studio 的 toolchains 加入 PATH 或设置 DROIDDESK_HDC。"
+                "找不到 hdc.exe，请将 DevEco Studio 的 toolchains 加入 PATH 或设置 PRUNEBENCH_HDC。"
                     .into(),
             )
     }

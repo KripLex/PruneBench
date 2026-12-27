@@ -58,28 +58,41 @@ impl Harmony {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let app = b.clone();
-        Button::new(SharedString::from(format!("hdc-keep-{}",b.id))).small().outline().label("保留…")
-            .accessibility_label(format!("保留{}",b.label))
-            .disabled(self.scanning||self.busy||!self.review.contains(b))
-            .on_click(cx.listener(move|view,_,w,cx|{
-                let Some(target)=view.target.clone()else{return};
-                let owner=cx.weak_entity();
-                let app=app.clone();
-                let effect=confirmation::Effect::Keep;
-                let preview=confirmation::Single{
-                    device:format!("HarmonyOS · {} · {} · 用户 {}",target.model,target.serial,target.user),
-                    effect,app:view.review_app(&app,effect),source:None,
-                    notice:"仅停止本机的重启跟踪，不更改设备。以后通过 DroidDesk 再次卸载时会重新跟踪。".into(),
+        Button::new(SharedString::from(format!("hdc-keep-{}", b.id)))
+            .small()
+            .outline()
+            .label("保留…")
+            .accessibility_label(format!("保留{}", b.label))
+            .disabled(self.scanning || self.busy || !self.review.contains(b))
+            .on_click(cx.listener(move |view, _, w, cx| {
+                let Some(target) = view.target.clone() else {
+                    return;
                 };
-                w.open_alert_dialog(cx,move|dialog,w,cx|{
-                    let owner=owner.clone();
-                    let app=app.clone();
-                    let t=target.clone();
-                    preview.render(dialog,w,cx)
-                        .on_ok(move|_,_,cx|{
-                            owner.update(cx,|view,cx|view.keep(t.clone(),app.clone(),cx)).ok();
-                            true
-                        })
+                let owner = cx.weak_entity();
+                let app = app.clone();
+                let effect = confirmation::Effect::Keep;
+                let preview = confirmation::Single {
+                    device: format!(
+                        "HarmonyOS · {} · {} · 用户 {}",
+                        target.model, target.serial, target.user
+                    ),
+                    effect,
+                    app: view.review_app(&app, effect),
+                    source: None,
+                    notice:
+                        "仅停止本机的重启跟踪，不更改设备。以后通过剪枝台再次卸载时会重新跟踪。"
+                            .into(),
+                };
+                w.open_alert_dialog(cx, move |dialog, w, cx| {
+                    let owner = owner.clone();
+                    let app = app.clone();
+                    let t = target.clone();
+                    preview.render(dialog, w, cx).on_ok(move |_, _, cx| {
+                        owner
+                            .update(cx, |view, cx| view.keep(t.clone(), app.clone(), cx))
+                            .ok();
+                        true
+                    })
                 });
             }))
     }

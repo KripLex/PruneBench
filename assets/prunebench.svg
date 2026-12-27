@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
+  <title>剪枝台 PruneBench · 分枝</title>
+  <defs>
+    <linearGradient id="night" x1=".18" y1="0" x2=".8" y2="1">
+      <stop stop-color="#294763"/>
+      <stop offset=".52" stop-color="#172b46"/>
+      <stop offset="1" stop-color="#0b162e"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".1" y1="0" x2=".75" y2="1">
+      <stop stop-color="#608398"/>
+      <stop offset=".72" stop-color="#2a435e"/>
+      <stop offset="1" stop-color="#2c3c55"/>
+    </linearGradient>
+    <linearGradient id="sap" gradientUnits="userSpaceOnUse" x1="43" y1="25" x2="43" y2="104">
+      <stop stop-color="#f3ffff"/>
+      <stop offset=".5" stop-color="#a1f7f0"/>
+      <stop offset="1" stop-color="#3be0d1"/>
+    </linearGradient>
+    <linearGradient id="shoot" x1=".74" y1="0" x2=".15" y2="1">
+      <stop stop-color="#d2fc87"/>
+      <stop offset=".58" stop-color="#7bed9f"/>
+      <stop offset="1" stop-color="#39dab5"/>
+    </linearGradient>
+    <linearGradient id="autumn" x1="0" y1="0" x2=".85" y2=".92">
+      <stop stop-color="#ffdb82"/>
+      <stop offset="1" stop-color="#ff8950"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#night)" stroke="url(#rim)" stroke-width="1.4"
+        d="M64 4C91 4 104 4 114 14S124 37 124 64 124 104 114 114 91 124 64 124 24 124 14 114 4 91 4 64 4 24 14 14 37 4 64 4Z"/>
+  <g fill="none" stroke="url(#sap)" stroke-linecap="butt">
+    <path stroke-width="10" d="M40 46V82"/>
+    <path stroke-linecap="round" stroke-width="10" d="M40 80C44 61 66 75 77 54"/>
+    <g stroke-width="8.5">
+      <circle cx="40" cy="36" r="10"/>
+      <circle cx="40" cy="92" r="10"/>
+    </g>
+  </g>
+  <path fill="url(#shoot)" d="M73 51C62 32 84 21 107 21 108 43 99 63 81.4 57Q87 44 98 32 83 40 73 51Z"/>
+  <path fill="#00ab8a" opacity=".24" d="M81.4 57Q87 44 98 32 Q106 24 107 21C108 43 99 63 81.4 57Z"/>
+  <path fill="url(#autumn)" d="M74 76C94 74 102 85 101 103 83 102 73 94 74 76Z"/>
+  <path fill="#e36442" opacity=".28" d="M74 76Q88 82 101 103C83 102 73 94 74 76Z"/>
+</svg>

@@ -3,6 +3,7 @@ mod adb;
 mod adb_status;
 mod analysis;
 mod app_detail;
+mod app_paths;
 mod appearance;
 mod command;
 mod confirmation;
@@ -305,11 +306,9 @@ impl Desk {
                     if bridge.shell(dev, &["am", "get-current-user"])? != snap.user.to_string() {
                         return Err("当前用户已切换，请刷新。".to_string());
                     }
-                    let dir = std::path::PathBuf::from(
-                        std::env::var_os("LOCALAPPDATA").ok_or("本机应用目录不可用")?,
-                    )
-                    .join("DroidDesk")
-                    .join("snapshots");
+                    let dir = app_paths::data_dir()
+                        .map_err(|err| err.to_string())?
+                        .join("snapshots");
                     let boot = bridge.boot_id(dev);
                     bridge.1.stage(9)?;
                     let original = Original::load(&dir, dev, &snap, &facts)?;
@@ -1396,6 +1395,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
+            cx.set_app_identity("PruneBench.Desktop", "剪枝台 PruneBench");
             gpui_kit::init(cx);
             cx.bind_keys([KeyBinding::new(
                 "ctrl-f",
@@ -1415,7 +1415,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(appearance::minimum(bounds.size)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("DroidDesk · Android 与 HarmonyOS 应用管理".into()),
+                        title: Some("剪枝台 PruneBench · Android 与 HarmonyOS 应用管理".into()),
                         ..Default::default()
                     }),
                     ..Default::default()

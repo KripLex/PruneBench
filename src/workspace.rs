@@ -95,6 +95,17 @@ pub(super) fn shell<T: 'static>(
         })
 }
 
+fn brand_icon() -> std::sync::Arc<Image> {
+    static ICON: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        std::sync::Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/prunebench.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
 pub(super) fn sidebar(hdc: bool, switch: Button, cx: &App) -> Div {
     let t = cx.theme();
     let current = Button::new("active-platform")
@@ -127,21 +138,26 @@ pub(super) fn sidebar(hdc: bool, switch: Button, cx: &App) -> Div {
                 .pr_3()
                 .gap_2()
                 .flex_shrink_0()
+                .child(img(brand_icon()).size_10().flex_shrink_0())
                 .child(
-                    h_flex()
-                        .justify_center()
-                        .size_8()
-                        .rounded(t.radius)
-                        .bg(accent(cx))
-                        .text_color(t.background)
-                        .child(Icon::new(IconName::SquareTerminal).large()),
-                )
-                .child(
-                    div()
-                        .text_xl()
+                    v_flex()
                         .flex_1()
-                        .font_weight(FontWeight::BOLD)
-                        .child("DroidDesk"),
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_lg()
+                                .line_height(rems(1.45))
+                                .font_weight(FontWeight::BOLD)
+                                .child("剪枝台"),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(0.8125))
+                                .line_height(rems(1.125))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent(cx))
+                                .child("PruneBench"),
+                        ),
                 )
                 .child(
                     Button::new("appearance")

@@ -7,7 +7,7 @@ mod tests {
     #[test]
     #[ignore = "read-only audit of the eight-row wireless HDC regression archive"]
     fn saved_wireless_archive() {
-        let dir = PathBuf::from(env::var_os("DROIDDESK_HDC_ARCHIVE").unwrap());
+        let dir = crate::app_paths::configured_path("HDC_ARCHIVE").unwrap();
         let path = dir.join("first.json");
         let b: Baseline = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let store = Store {

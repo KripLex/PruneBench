@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "PruneBench"
+version = "0.3.0"
+dependencies = [
+ "embed-resource",
+ "gpui-kit",
+ "jiff 0.2.46",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wait-timeout",
+ "zip",
+]
+
+[[package]]
 name = "accesskit"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1316,19 +1330,6 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
-
-[[package]]
-name = "droid-desk"
-version = "0.3.0"
-dependencies = [
- "gpui-kit",
- "jiff 0.2.46",
- "serde",
- "serde_json",
- "tempfile",
- "wait-timeout",
- "zip",
-]
 
 [[package]]
 name = "dunce"

@@ -518,7 +518,7 @@ mod tests {
     #[test]
     #[ignore = "read-only comparison with a specified MRX-W09 snapshot and an in-memory copy"]
     fn tablet_snapshot_preview() {
-        let path = std::env::var_os("DROIDDESK_TEST_SNAPSHOT").unwrap();
+        let path = crate::app_paths::configured_path("TEST_SNAPSHOT").unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let mut original: Original = serde_json::from_slice(&bytes).unwrap();
         let bridge = Bridge::new(adb::find_adb().unwrap());

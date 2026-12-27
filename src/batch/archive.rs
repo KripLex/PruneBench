@@ -270,7 +270,7 @@ mod tests {
     #[test]
     #[ignore = "read-only check of the supplied 50-row Android test history"]
     fn verify_device_archive() {
-        let path = PathBuf::from(env::var_os("DROIDDESK_CHECK_LOG").unwrap());
+        let path = crate::app_paths::configured_path("CHECK_LOG").unwrap();
         let bytes = fs::read(&path).unwrap();
         let a = Archive::read(bytes.as_slice()).unwrap();
         assert_eq!(a.damaged, 0);
