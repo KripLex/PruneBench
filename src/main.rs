@@ -11,6 +11,7 @@ mod harmony_ui;
 mod hdc;
 mod list_ui;
 mod matepad;
+mod package_manifest;
 use list_ui::Choice;
 mod panels;
 mod smart_ui;
