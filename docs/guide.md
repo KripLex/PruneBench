@@ -8,6 +8,12 @@
 
 若已连接设备但列表为空，先确认调试工具可用。Android 使用 `adb devices -l`，HarmonyOS 使用 `hdc list targets -v`。设备显示未授权时，请解锁并在设备端核对授权提示。设备在线后回到剪枝台，按 F5 刷新。
 
+## 安装包检查
+
+选择 APK 或 HAP 后，剪枝台会读取安装包根目录的 `AndroidManifest.xml` 或 `module.json`。清单须为未加密的普通文件，解压后最多 4 MiB。若包内有重名条目、清单头信息不一致或校验失败，程序会在安装前停止。请从可信来源重新获取完整安装包。
+
+读取清单只能确认包名及可读取的版本信息，无法证明发布者身份。应用签名和安装权限由设备系统检查。
+
 ## 升级与数据位置
 
 剪枝台 PruneBench 原名 DroidDesk。运行 `PruneBench.exe` 即可使用 Android 和 HarmonyOS 两套功能。升级前请退出旧版，保留程序旁的 `legacy` 目录，以便继续关联早期 Android 精简记录。

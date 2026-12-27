@@ -7,7 +7,6 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Read,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -132,15 +131,8 @@ fn manifest(path: &Path) -> Outcome<(String, u64)> {
         #[serde(rename = "versionCode")]
         version: u64,
     }
-    let mut zip = zip::ZipArchive::new(fs::File::open(path).map_err(|e| e.to_string())?)
-        .map_err(|_| "无法打开 HAP 压缩包。")?;
-    let file = zip
-        .by_name("module.json")
-        .map_err(|_| "该 HAP 缺少 module.json。")?;
-    if file.size() > 4 * 1024 * 1024 {
-        return Err("HAP 清单过大。".into());
-    }
-    let app = serde_json::from_reader::<_, Manifest>(file.take(4 * 1024 * 1024 + 1))
+    let json = crate::package_manifest::read(path, "HAP", "module.json")?;
+    let app = serde_json::from_slice::<Manifest>(&json)
         .map_err(|_| "无法解析 HAP 的包名或版本。")?
         .app;
     if !valid(&app.id) {

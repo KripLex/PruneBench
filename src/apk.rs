@@ -1,7 +1,6 @@
 //! Read the unqualified package attribute of the root Android binary XML node.
 //! No APK extraction, executable content, or dependency on Android build-tools.
-use std::{fs::File, io::Read, path::Path};
-const LIMIT: u64 = 4 * 1024 * 1024;
+use std::path::Path;
 
 fn word(b: &[u8], p: usize) -> Option<usize> {
     Some(u16::from_le_bytes(b.get(p..p + 2)?.try_into().ok()?) as usize)
@@ -99,19 +98,7 @@ pub(crate) fn inspect(path: &Path) -> Result<String, String> {
     {
         return Err("请选择单个 .apk 文件。".into());
     }
-    let file = File::open(path).map_err(|e| format!("无法读取 APK，{e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|_| "文件不是有效的 APK 压缩包。")?;
-    let entry = zip
-        .by_name("AndroidManifest.xml")
-        .map_err(|_| "APK 缺少 AndroidManifest.xml。")?;
-    let mut xml = Vec::new();
-    entry
-        .take(LIMIT + 1)
-        .read_to_end(&mut xml)
-        .map_err(|_| "无法解压 APK 清单。")?;
-    if xml.len() as u64 > LIMIT {
-        return Err("APK 清单超过 4 MiB。".into());
-    }
+    let xml = crate::package_manifest::read(path, "APK", "AndroidManifest.xml")?;
     manifest(&xml)
         .filter(|s| super::adb::valid_package(s))
         .ok_or_else(|| "无法确认 APK 包名，请检查文件。".into())

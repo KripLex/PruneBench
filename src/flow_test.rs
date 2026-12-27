@@ -1,7 +1,7 @@
 use super::adb::{Action, Bridge};
 use std::{fs, io::Write, path::Path, process::Command};
 
-fn test_archive(path: &Path) {
+fn android_manifest() -> Vec<u8> {
     let mut pool = vec![0u8; 40];
     pool[0] = 1;
     pool[2] = 28;
@@ -34,14 +34,55 @@ fn test_archive(path: &Path) {
     xml.extend(pool);
     xml.extend(root);
     xml[4] = xml.len() as u8;
+    xml
+}
+
+fn test_archive(path: &Path) {
     let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
     z.start_file(
         "AndroidManifest.xml",
         zip::write::SimpleFileOptions::default(),
     )
     .unwrap();
-    z.write_all(&xml).unwrap();
+    z.write_all(&android_manifest()).unwrap();
     z.finish().unwrap();
+}
+
+#[test]
+fn apk_and_hap_manifests_support_aligned_and_streamed_archives() {
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let apk = dir.path().join("测试 应用.APK");
+    let hap = dir.path().join("测试 应用.HAP");
+    let json = br#"{"app":{"bundleName":"com.example.demo","versionCode":42}}"#;
+    let xml = android_manifest();
+    for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+        for stream in [false, true] {
+            for (path, name, bytes) in [
+                (&apk, "AndroidManifest.xml", xml.as_slice()),
+                (&hap, "module.json", json.as_slice()),
+            ] {
+                let options = SimpleFileOptions::default().compression_method(method);
+                let file = fs::File::create(path).unwrap();
+                if stream {
+                    // A streaming writer puts sizes and CRC after the data.
+                    let mut writer = ZipWriter::new_stream(file);
+                    writer.start_file(name, options).unwrap();
+                    writer.write_all(bytes).unwrap();
+                    writer.finish().unwrap();
+                } else {
+                    let mut writer = ZipWriter::new(file);
+                    writer.start_file(name, options.with_alignment(4)).unwrap();
+                    writer.write_all(bytes).unwrap();
+                    writer.finish().unwrap();
+                }
+            }
+            assert_eq!(crate::apk::inspect(&apk).unwrap(), "com.example.demo");
+            let package = crate::hdc::Hap::prepare(hap.clone()).unwrap();
+            assert_eq!(package.id, "com.example.demo");
+            assert_eq!(package.version, 42);
+        }
+    }
 }
 
 #[test]
