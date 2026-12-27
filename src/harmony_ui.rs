@@ -16,14 +16,24 @@ enum Scope {
     System,
     All,
     Review,
+    Snapshot,
 }
+const LIBRARY: [Scope; 3] = [Scope::All, Scope::Preinstalled, Scope::System];
 impl Scope {
+    fn library(self) -> bool {
+        LIBRARY.contains(&self)
+    }
+    fn browsable_during_scan(self, current: Self) -> bool {
+        !matches!(current, Self::Review | Self::Snapshot)
+            && !matches!(self, Self::Recoverable | Self::Review | Self::Snapshot)
+    }
     fn matches(self, b: &Bundle) -> bool {
         match self {
             Self::All | Self::Review => true,
             Self::Preinstalled => b.flags.as_ref().is_some_and(|f| f.preinstalled),
             Self::Smart | Self::Optional => b.marked_removable(),
             Self::Recoverable => true,
+            Self::Snapshot => false,
             Self::System => b.flags.as_ref().is_some_and(|f| f.system),
         }
     }
@@ -32,6 +42,7 @@ impl Scope {
             Self::Smart => "智能精简",
             Self::All => "全部应用",
             Self::Review => "重启后检查",
+            Self::Snapshot => "快照与还原",
             Self::Preinstalled => "预装应用",
             Self::Optional => "可卸载预装",
             Self::Recoverable => "可恢复预装",
@@ -40,6 +51,7 @@ impl Scope {
     }
 }
 pub(super) struct Harmony {
+    focus: FocusHandle,
     owner: WeakEntity<Desk>,
     bridge: Option<Hdc>,
     devices: Vec<String>,
@@ -60,6 +72,7 @@ pub(super) struct Harmony {
     indices: Vec<usize>,
     scroll: UniformListScrollHandle,
     scanning: bool,
+    scanned: usize,
     stopping: bool,
     busy: bool,
     waiting_for_unlock: bool,
@@ -72,13 +85,17 @@ impl Harmony {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用名称或包名"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用或包名   Ctrl+F"));
         let sub = cx.subscribe_in(&search, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.filter(true, cx)
             }
         });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let mut view = Self {
+            focus,
             owner,
             bridge: None,
             devices: vec![],
@@ -99,6 +116,7 @@ impl Harmony {
             indices: vec![],
             scroll: UniformListScrollHandle::new(),
             scanning: false,
+            scanned: 0,
             stopping: false,
             busy: false,
             waiting_for_unlock: false,
@@ -211,6 +229,7 @@ impl Harmony {
             None
         };
         self.scanning = true;
+        self.scanned = 0;
         self.review = Review::default();
         let prior = self.store.take();
         self.batch = None;
@@ -284,6 +303,7 @@ impl Harmony {
                                 this.apps[offset].flags = f;
                                 offset += 1;
                             }
+                            this.scanned = offset;
                             this.status = format!("正在核对预装属性 · {offset} / {}", ids.len());
                             this.filter(false, cx);
                             this.stopping
@@ -430,67 +450,80 @@ impl Harmony {
         })
         .detach()
     }
+    fn review_app(&self, b: &Bundle, effect: confirmation::Effect) -> confirmation::Item {
+        let removing = effect == confirmation::Effect::Uninstall;
+        confirmation::Item {
+            name: b.label.clone(),
+            package: b.id.clone(),
+            kind: match &b.flags {
+                Some(flags) if flags.preinstalled && flags.system => "系统预装",
+                Some(flags) if !flags.preinstalled && flags.system => "系统应用",
+                Some(flags) if !flags.preinstalled => "普通应用",
+                None if effect == confirmation::Effect::Keep => "类型未知",
+                _ => "预装应用",
+            },
+            version: b.flags.as_ref().map(|f| f.version.to_string()),
+            risk: removing.then(|| {
+                let risk = self.facts.assess(b, self.scene).risk;
+                if !self.facts.complete && risk < Risk::Medium {
+                    Risk::Unknown
+                } else {
+                    risk
+                }
+            }),
+            impact: removing.then(|| b.removal_warning()),
+        }
+    }
     fn confirm(&self, op: Action, w: &mut Window, cx: &mut Context<Self>) {
+        use confirmation::{Effect, Item, Single};
         let Some(t) = self.target.clone() else { return };
         if self.busy || self.scanning {
             return;
         }
-        let (title, description, verb) = match &op {
+        let (effect, app, notice) = match &op {
             Action::Restore(b) => (
-                format!("恢复「{}」？", b.label),
-                format!(
-                    "{}\n将自动打开手机设置，点击此应用的恢复按钮并核实结果。请保持手机解锁，期间不要触碰屏幕。已删除的数据无法保证找回。",
-                    b.id
-                ),
-                "恢复",
+                Effect::Restore,
+                self.review_app(b, Effect::Restore),
+                "将打开手机设置并自动点击恢复，随后核验结果。请保持手机解锁，勿触碰屏幕。恢复应用不保证找回已删除的数据。",
             ),
             Action::Install(h) => (
-                "安装 HAP？".to_string(),
-                format!(
-                    "{}\n{} · 版本代码 {}\n仅安装来源可信的签名包。普通 HAP 无法获取系统应用身份。请留意手机提示。",
-                    h.source.display(),
-                    h.id,
-                    h.version
-                ),
-                "安装",
+                Effect::InstallHap,
+                Item {
+                    name: String::new(),
+                    package: h.id.clone(),
+                    kind: "本地 HAP",
+                    version: Some(h.version.to_string()),
+                    risk: None,
+                    impact: None,
+                },
+                "仅安装来源可信的签名包。普通 HAP 无法获取系统应用身份，请留意手机提示。",
             ),
             Action::Remove(b) => (
-                format!("卸载「{}」？", b.label),
-                format!(
-                    "{}\n{}\n将为当前用户卸载并请求系统保留数据。不能保证数据保留或应用可恢复，请先备份。",
-                    b.id,
-                    b.removal_warning()
-                ),
-                "卸载",
+                Effect::Uninstall,
+                self.review_app(b, Effect::Uninstall),
+                "将为当前用户卸载应用，并请求系统保留数据。数据可能丢失，应用也可能无法恢复，请先备份。",
             ),
         };
+        let preview = Single {
+            app,
+            effect,
+            device: format!("HarmonyOS · {} · {} · 用户 {}", t.model, t.serial, t.user),
+            source: if let Action::Install(h) = &op {
+                Some(h.source.clone())
+            } else {
+                None
+            },
+            notice: notice.into(),
+        };
         let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, window, _| {
+        w.open_alert_dialog(cx, move |dialog, w, cx| {
             let (target, op, owner) = (t.clone(), op.clone(), owner.clone());
-            dialog
-                .confirm()
-                .centered()
-                .width(window.rem_size() * 32.)
-                .title(title.clone())
-                .description(
-                    v_flex()
-                        .gap_3()
-                        .child(format!("{} · {} · 用户 {}", t.model, t.serial, t.user))
-                        .child(description.clone()),
-                )
-                .ok_text(verb)
-                .cancel_text("取消")
-                .ok_variant(if matches!(op, Action::Remove(_)) {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Primary
-                })
-                .on_ok(move |_, _, cx| {
-                    owner
-                        .update(cx, |this, cx| this.execute(target.clone(), op.clone(), cx))
-                        .ok();
-                    true
-                })
+            preview.render(dialog, w, cx).on_ok(move |_, _, cx| {
+                owner
+                    .update(cx, |this, cx| this.execute(target.clone(), op.clone(), cx))
+                    .ok();
+                true
+            })
         });
     }
     fn apply_verified(
@@ -579,185 +612,230 @@ impl Harmony {
 }
 
 impl Harmony {
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let info = cx.theme().info;
-        let mut side = v_flex()
-            .w(rems(14.5))
-            .flex_shrink_0()
-            .h_full()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .px_3()
-            .gap_1()
-            .child(
-                h_flex()
-                    .h(rems(4.5))
-                    .px_2()
-                    .gap_3()
-                    .child(Icon::new(IconName::SquareTerminal).large().text_color(info))
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("DroidDesk"),
-                    ),
-            )
-            .child(
-                Button::new("android")
-                    .outline()
-                    .label("返回 Android · ADB")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.owner
-                            .update(cx, |desk, cx| {
-                                desk.harmony = None;
-                                desk.refresh(None, cx);
-                                cx.notify()
-                            })
-                            .ok();
-                    })),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .pt_3()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("HarmonyOS · HDC"),
-            );
-        let mut devices = div().id("hdc-devices").max_h(rems(9.)).overflow_y_scroll();
+    fn navigation_disabled(&self, scope: Scope) -> bool {
+        self.busy
+            || (self.scanning && !scope.browsable_during_scan(self.scope))
+            || (self.target.is_none() && matches!(scope, Scope::Recoverable | Scope::Review))
+    }
+
+    fn navigate(&mut self, scope: Scope, w: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_disabled(scope) {
+            return;
+        }
+        if !self.scope.library() || !scope.library() {
+            self.search.update(cx, |s, cx| s.set_value("", w, cx));
+        }
+        self.checked.clear();
+        self.only_suggested = false;
+        if scope == Scope::Recoverable && self.recoverable.is_none() {
+            self.read_recovery(cx);
+            return;
+        }
+        self.scope = scope;
+        if scope == Scope::Review {
+            self.refresh(self.target.as_ref().map(|t| t.serial.clone()), false, w, cx);
+        } else {
+            self.filter(true, cx);
+        }
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        use gpui_kit::assets::IconName as Glyph;
+        use workspace::{destination, section};
+        let switch = Button::new("android")
+            .disabled(self.busy)
+            .accessibility_label("切换到 Android · ADB")
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.owner
+                    .update(cx, |desk, cx| {
+                        desk.harmony = None;
+                        w.focus(&desk.focus, cx);
+                        desk.refresh(None, cx);
+                        cx.notify()
+                    })
+                    .ok();
+            }));
+        let mut devices = workspace::devices("HDC", self.devices.is_empty(), self.scanning, cx);
         for serial in &self.devices {
             let id = serial.clone();
-            let chosen = self.target.as_ref().is_some_and(|t| t.serial == id);
+            let target = self.target.as_ref().filter(|t| t.serial == id);
+            let link = if id.contains(':') { "无线" } else { "USB" };
+            let detail = target.map_or_else(
+                || format!("HDC · {link}"),
+                |t| format!("HDC · {link} · 用户 {}", t.user),
+            );
             devices = devices.child(
-                Button::new(SharedString::from(format!("usb-{id}")))
-                    .ghost()
-                    .w_full()
-                    .label(id.clone())
-                    .aria_selected(chosen)
-                    .when(chosen, |b| b.icon(IconName::Check))
-                    .disabled(self.busy || self.scanning)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.refresh(Some(id.clone()), false, w, cx)
-                    })),
-            );
-        }
-        side = side.child(devices);
-        if let Some(t) = &self.target {
-            side = side.child(
-                div()
-                    .px_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("{} · 用户 {}", t.model, t.user)),
-            );
-        }
-        side = side.child(
-            div()
-                .mt_3()
-                .pt_3()
-                .px_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .text_xs()
-                .text_color(muted)
-                .child("应用库"),
-        );
-        for scope in [
-            Scope::Smart,
-            Scope::Optional,
-            Scope::Recoverable,
-            Scope::Preinstalled,
-            Scope::System,
-            Scope::All,
-            Scope::Review,
-        ] {
-            let chosen = self.scope == scope;
-            let count = if scope == Scope::Review {
-                if self.review.issue.is_some() || self.store.is_none() {
-                    "—".into()
-                } else {
-                    self.returned().to_string()
-                }
-            } else if scope == Scope::Recoverable {
-                self.recoverable
-                    .as_ref()
-                    .map(|v| v.len().to_string())
-                    .unwrap_or_else(|| "读取".into())
-            } else {
-                self.apps
-                    .iter()
-                    .filter(|b| scope.matches(b))
-                    .count()
-                    .to_string()
-            };
-            side = side.child(
-                Button::new(("hdc-scope", scope as usize))
-                    .ghost()
-                    .w_full()
-                    .h_9()
-                    .aria_selected(chosen)
-                    .disabled(
-                        self.busy
-                            || (self.scanning && self.scope == Scope::Review)
-                            || (matches!(scope, Scope::Recoverable | Scope::Review)
-                                && (self.scanning || self.target.is_none())),
-                    )
-                    .when(scope == Scope::Recoverable, |b| {
-                        b.tooltip("自动打开手机设置读取清单。请保持手机解锁。")
-                    })
-                    .accessibility_label(scope.label())
-                    .when(chosen, |b| b.bg(info.opacity(0.11)))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .when(chosen, |v| v.text_color(info))
-                            .child(div().flex_1().child(scope.label()))
-                            .child(count),
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if scope == Scope::Review {
-                            this.scope = scope;
-                            this.search.update(cx, |s, cx| s.set_value("", w, cx));
-                            this.refresh(
-                                this.target.as_ref().map(|t| t.serial.clone()),
-                                false,
-                                w,
-                                cx,
-                            );
-                            return;
-                        }
-                        if scope == Scope::Recoverable && this.recoverable.is_none() {
-                            this.read_recovery(cx);
-                            return;
-                        }
-                        this.scope = scope;
-                        this.only_suggested = false;
-                        this.checked.clear();
-                        this.filter(true, cx)
-                    })),
-            );
-        }
-        side.child(div().flex_1())
-            .when_some(self.store.as_ref(), |s, store| {
-                s.child(
-                    div()
-                        .px_2()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("首次快照 · {} 项", store.count())),
+                workspace::device(
+                    serial,
+                    target.map_or(serial, |t| &t.model),
+                    detail,
+                    target.is_some(),
+                    true,
+                    cx,
                 )
-            })
+                .disabled(self.busy || self.scanning)
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.refresh(Some(id.clone()), false, w, cx)),
+                ),
+            );
+        }
+        let locked = self.busy || self.scanning || self.target.is_none();
+        let item = |id, icon, scope: Scope, count| {
+            let library = scope == Scope::All;
+            destination(
+                id,
+                icon,
+                if library { "应用库" } else { scope.label() },
+                count,
+                self.scope == scope || (library && self.scope.library()),
+                cx,
+            )
+            .disabled(self.navigation_disabled(scope))
+            .on_click(cx.listener(move |this, _, w, cx| this.navigate(scope, w, cx)))
+        };
+        let nav = workspace::navigation(cx)
+            .child(section("应用管理", cx))
+            .child(item("smart", Glyph::ChartPie, Scope::Smart, None))
+            .child(item(
+                "library",
+                Glyph::LayoutGrid,
+                Scope::All,
+                self.target.as_ref().map(|_| self.apps.len().to_string()),
+            ))
+            .child(item(
+                "optional",
+                Glyph::Package,
+                Scope::Optional,
+                self.target.as_ref().map(|_| {
+                    self.apps
+                        .iter()
+                        .filter(|b| b.marked_removable())
+                        .count()
+                        .to_string()
+                }),
+            ))
+            .child(
+                item(
+                    "recoverable",
+                    Glyph::Undo,
+                    Scope::Recoverable,
+                    Some(
+                        self.recoverable
+                            .as_ref()
+                            .map_or_else(|| "读取".into(), |r| r.len().to_string()),
+                    ),
+                )
+                .tooltip("自动打开手机设置读取清单，请保持手机解锁"),
+            )
+            .child(section("检查与还原", cx))
+            .child(
+                item(
+                    "review",
+                    Glyph::ListRestart,
+                    Scope::Review,
+                    self.store
+                        .as_ref()
+                        .filter(|_| self.review.issue.is_none())
+                        .map(|_| self.returned().to_string()),
+                )
+                .tooltip("立即核对卸载状态，不会重启设备或自动卸载"),
+            )
+            .child(item("snapshot", Glyph::Database, Scope::Snapshot, None))
+            .child(workspace::archives(
+                destination(
+                    "hdc-history",
+                    Glyph::FileClock,
+                    "操作历史…",
+                    None,
+                    false,
+                    cx,
+                )
+                .disabled(locked || self.store.is_none())
+                .on_click(cx.listener(|this, _, w, cx| this.show_history(w, cx))),
+                destination(
+                    "hdc-results",
+                    Glyph::ListChecks,
+                    "批量结果…",
+                    None,
+                    false,
+                    cx,
+                )
+                .disabled(self.batch.is_none() || self.running())
+                .tooltip("查看本次扫描后的最近一次批量结果，过往操作请查看操作历史")
+                .on_click(cx.listener(|this, _, w, cx| this.show_results(w, cx))),
+                cx,
+            ));
+        workspace::sidebar(true, switch, cx)
+            .child(devices)
+            .child(nav)
             .child(
                 div()
-                    .p_2()
-                    .pb_4()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .text_xs()
-                    .text_color(muted)
-                    .child("读取可恢复清单时会打开手机设置。请保持手机解锁，等待操作结束。"),
+                    .text_color(cx.theme().muted_foreground)
+                    .child("读取恢复清单会打开手机设置，请保持手机解锁。"),
             )
+    }
+    fn library_tabs(&self, cx: &Context<Self>) -> Div {
+        workspace::tabs().children(LIBRARY.into_iter().map(|scope| {
+            let n = self.apps.iter().filter(|b| scope.matches(b)).count();
+            workspace::tab(
+                ("hdc-scope", scope as usize),
+                format!("{}  {n}", scope.label()),
+                self.scope == scope,
+                cx,
+            )
+            .disabled(self.navigation_disabled(scope))
+            .on_click(cx.listener(move |this, _, w, cx| this.navigate(scope, w, cx)))
+        }))
+    }
+    fn scan_progress(&self, cx: &Context<Self>) -> Div {
+        let stop = Button::new("stop-hdc")
+            .small()
+            .outline()
+            .label(if self.stopping {
+                "正在停止…"
+            } else {
+                "停止扫描"
+            })
+            .disabled(self.stopping)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.stopping = true;
+                this.status = "将在本批扫描完成后停止…".into();
+                cx.notify();
+            }));
+        let progress = (self.scanned < self.apps.len()).then_some((self.scanned, self.apps.len()));
+        workspace::scan_progress(self.status.clone(), progress, false, stop, cx)
+    }
+    fn snapshot_page(&self, cx: &Context<Self>) -> AnyElement {
+        if self.scanning {
+            return workspace::empty("正在更新应用清单", "本次扫描不会改写首次快照。", cx)
+                .into_any_element();
+        }
+        let (Some(t), Some(store)) = (&self.target, &self.store) else {
+            return workspace::empty(
+                "首次快照暂不可用",
+                "连接设备并完成扫描后，可在这里比对和还原预装应用。",
+                cx,
+            )
+            .into_any_element();
+        };
+        let pre = self
+            .apps
+            .iter()
+            .filter(|b| Scope::Preinstalled.matches(b))
+            .count();
+        workspace::snapshot(format!("{} · {} · 用户 {}",t.model,t.serial,t.user),
+            format!("{} 个应用 · 已识别 {pre} 个预装应用",self.apps.len()),store.summary(),
+            "仅恢复首次快照中已启用、当前缺失且系统提供恢复按钮的普通预装应用。比对可能打开手机设置，请保持手机解锁。",
+            Button::new("hdc-snapshot").primary().icon(IconName::Undo).label("还原快照…")
+                .disabled(self.busy || self.scanning || !self.checked.is_empty())
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.refresh(this.target.as_ref().map(|t| t.serial.clone()), true, w, cx)
+                })),cx).into_any_element()
     }
     fn row(&self, b: &Bundle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         if self.scope == Scope::Smart {
@@ -798,9 +876,12 @@ impl Harmony {
             .w_full()
             .px_5()
             .gap_2()
-            .h(rems(4.25))
+            .h(rems(3.75))
             .border_b_1()
             .border_color(cx.theme().border)
+            .when(self.checked.contains(&b.id), |r| {
+                r.bg(cx.theme().info.opacity(0.075))
+            })
             .hover(|v| v.bg(cx.theme().muted))
             .when(self.scope.has_batch(), |row| {
                 row.child(self.row_check(b, cx))
@@ -883,104 +964,49 @@ impl Render for Harmony {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let locked = self.busy || self.scanning || self.target.is_none();
-        let title = h_flex()
-            .px_5()
-            .h(rems(4.5))
-            .gap_2()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .flex_1()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.scope.label()),
-            )
-            .when(self.scanning && self.target.is_some(), |bar| {
-                bar.child(
-                    Button::new("stop-hdc")
-                        .outline()
-                        .label("停止扫描")
-                        .disabled(self.stopping)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.stopping = true;
-                            this.status = "将在本批扫描完成后停止…".into();
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!self.scanning, |bar| {
-                bar.child(
-                    Button::new("hdc-history")
-                        .outline()
-                        .label("操作历史…")
-                        .disabled(locked || self.store.is_none())
-                        .on_click(cx.listener(|this, _, w, cx| this.show_history(w, cx))),
-                )
-                .child(
-                    Button::new("hdc-snapshot")
-                        .outline()
-                        .label("还原快照…")
-                        .disabled(locked || self.store.is_none() || !self.checked.is_empty())
-                        .tooltip("重新完整扫描，对比首次快照并预览可还原的预装应用")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.refresh(
-                                this.target.as_ref().map(|t| t.serial.clone()),
-                                true,
-                                w,
-                                cx,
-                            )
-                        })),
-                )
-            })
-            .child(
-                Button::new("hdc-refresh")
-                    .outline()
-                    .icon(IconName::RefreshCw)
-                    .label(if self.scope == Scope::Recoverable {
-                        "重读清单"
+        let snapshot = self.scope == Scope::Snapshot;
+        let title = workspace::header(
+            if self.scope.library() {
+                "应用库"
+            } else {
+                self.scope.label()
+            },
+            (!snapshot && self.target.is_some()).then_some((
+                &self.search,
+                self.indices.len(),
+                self.busy,
+            )),
+            cx,
+        )
+        .child(
+            Button::new("hdc-refresh")
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label(if self.scope == Scope::Recoverable {
+                    "重读清单"
+                } else {
+                    "刷新"
+                })
+                .loading(self.scanning)
+                .disabled(self.scanning || self.busy)
+                .on_click(cx.listener(|this, _, w, cx| {
+                    if this.scope == Scope::Recoverable {
+                        this.read_recovery(cx)
                     } else {
-                        "刷新"
-                    })
-                    .loading(self.scanning)
-                    .disabled(self.scanning || self.busy)
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        if this.scope == Scope::Recoverable {
-                            this.read_recovery(cx)
-                        } else {
-                            this.refresh(
-                                this.target.as_ref().map(|t| t.serial.clone()),
-                                false,
-                                w,
-                                cx,
-                            )
-                        }
-                    })),
-            )
-            .child(
+                        this.refresh(this.target.as_ref().map(|t| t.serial.clone()), false, w, cx)
+                    }
+                })),
+        )
+        .when(!snapshot && self.target.is_some(), |v| {
+            v.child(
                 Button::new("hap")
                     .outline()
                     .icon(IconName::Plus)
                     .label("安装 HAP…")
                     .disabled(locked || !self.checked.is_empty())
                     .on_click(cx.listener(|this, _, w, cx| this.choose_hap(w, cx))),
-            );
-        let search = h_flex()
-            .px_5()
-            .pb_4()
-            .gap_3()
-            .child(
-                div().flex_1().child(
-                    Input::new(&self.search)
-                        .disabled(self.busy)
-                        .prefix(Icon::new(IconName::Search).small().text_color(muted))
-                        .cleanable(true),
-                ),
             )
-            .child(
-                div()
-                    .text_color(muted)
-                    .child(format!("{} 项", self.indices.len())),
-            );
+        });
         let columns = h_flex()
             .px_5()
             .gap_2()
@@ -1017,9 +1043,13 @@ impl Render for Harmony {
                         "操作"
                     }),
             );
-        let body = if self.indices.is_empty() {
+        let body = if snapshot {
+            self.snapshot_page(cx)
+        } else if self.indices.is_empty() {
             let message = if self.waiting_for_unlock {
                 "正在等待手机解锁…"
+            } else if self.scanning && self.target.is_some() {
+                "扫描完成后将显示符合条件的应用。"
             } else if self.scanning || self.target.is_none() || self.busy || self.error {
                 &self.status
             } else if self.scope == Scope::Recoverable && self.displayed().is_empty() {
@@ -1029,14 +1059,20 @@ impl Render for Harmony {
             } else {
                 "没有匹配的应用"
             };
-            v_flex()
-                .flex_1()
-                .justify_center()
-                .items_center()
-                .px_5()
-                .text_color(muted)
-                .child(message.to_string())
-                .into_any_element()
+            let label = if self.scanning || self.busy {
+                "正在读取设备"
+            } else if self.target.is_none() {
+                "设备尚未就绪"
+            } else if self.error {
+                "读取未完成"
+            } else if self.scope == Scope::Review && self.returned() == 0 {
+                "检查完成"
+            } else if self.scope == Scope::Recoverable && self.displayed().is_empty() {
+                "清单为空"
+            } else {
+                "暂无匹配结果"
+            };
+            workspace::empty(label, message, cx).into_any_element()
         } else {
             let list = uniform_list(
                 if self.scope == Scope::Smart {
@@ -1069,59 +1105,60 @@ impl Render for Harmony {
                 ))
                 .into_any_element()
         };
-        let footer = h_flex()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .text_xs()
-            .gap_2()
-            .flex_shrink_0()
-            .text_color(if self.error { cx.theme().danger } else { muted })
-            .child(
-                Icon::new(if self.error {
-                    IconName::CircleAlert
-                } else {
-                    IconName::Info
+        let footer = workspace::footer(&self.status, self.error, cx);
+        workspace::shell(
+            &self.focus,
+            (!snapshot && self.target.is_some() && !self.busy).then_some(&self.search),
+            cx,
+        )
+        .child(self.sidebar(cx))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(title)
+                .when(self.scanning && self.target.is_some(), |v| {
+                    v.child(self.scan_progress(cx))
                 })
-                .small(),
-            )
-            .child(div().flex_1().min_w_0().child(self.status.clone()))
-            .when(self.batch.is_some() && !self.running(), |footer| {
-                footer.child(
-                    Button::new("hdc-results")
-                        .small()
-                        .outline()
-                        .label("批量结果…")
-                        .on_click(cx.listener(|this, _, w, cx| this.show_results(w, cx))),
+                .when(self.waiting_for_unlock, |v| v.child(self.unlock_notice(cx)))
+                .when(self.scope == Scope::Smart && self.target.is_some(), |v| {
+                    v.child(self.smart_bar(cx))
+                })
+                .when(
+                    self.scope == Scope::Review && !self.scanning && self.target.is_some(),
+                    |v| v.child(self.review_bar(cx)),
                 )
-            });
-        h_flex()
-            .items_stretch()
-            .size_full()
-            .text_sm()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.sidebar(cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(title)
-                    .when(self.waiting_for_unlock, |v| v.child(self.unlock_notice(cx)))
-                    .when(self.scope == Scope::Smart, |v| v.child(self.smart_bar(cx)))
-                    .when(self.scope == Scope::Review && !self.scanning, |v| {
-                        v.child(self.review_bar(cx))
-                    })
-                    .child(search)
-                    .when(
-                        !self.waiting_for_unlock && (self.scope.has_batch() || self.running()),
-                        |v| v.child(self.batch_bar(cx)),
-                    )
-                    .child(columns)
-                    .child(body)
-                    .child(footer),
-            )
+                .when(self.scope.library() && self.target.is_some(), |v| {
+                    v.child(self.library_tabs(cx))
+                })
+                .when(!snapshot && !self.indices.is_empty(), |v| v.child(columns))
+                .child(body)
+                .when(
+                    !self.waiting_for_unlock && (!self.checked.is_empty() || self.running()),
+                    |v| v.child(self.batch_bar(cx)),
+                )
+                .when(!self.scanning && (snapshot || self.target.is_some()), |v| {
+                    v.child(footer)
+                }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::{LIBRARY, Scope};
+
+    #[test]
+    fn browsing_does_not_interrupt_snapshot_or_review() {
+        for tab in LIBRARY {
+            assert!(tab.browsable_during_scan(Scope::Smart));
+            assert!(!tab.browsable_during_scan(Scope::Review));
+            assert!(!tab.browsable_during_scan(Scope::Snapshot));
+            assert!(!Scope::Recoverable.browsable_during_scan(tab));
+            assert!(!Scope::Review.browsable_during_scan(tab));
+            assert!(!Scope::Snapshot.browsable_during_scan(tab));
+        }
+        assert!(!Scope::Snapshot.has_batch());
     }
 }

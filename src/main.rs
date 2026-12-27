@@ -4,10 +4,13 @@ mod adb_status;
 mod analysis;
 mod app_detail;
 mod command;
+mod confirmation;
 mod harmony_ui;
 mod hdc;
 mod matepad;
+mod panels;
 mod smart_ui;
+mod workspace;
 use analysis::{Facts, Original, Risk, assess};
 mod apk;
 mod archive_ui;
@@ -41,16 +44,9 @@ enum Filter {
     Off,
     Groups,
     Review,
+    Snapshot,
 }
-const FILTERS: [Filter; 7] = [
-    Filter::Smart,
-    Filter::All,
-    Filter::User,
-    Filter::System,
-    Filter::Off,
-    Filter::Groups,
-    Filter::Review,
-];
+const LIBRARY: [Filter; 4] = [Filter::All, Filter::User, Filter::System, Filter::Off];
 impl Filter {
     fn label(self) -> &'static str {
         match self {
@@ -61,18 +57,11 @@ impl Filter {
             Self::Off => "已停用",
             Self::Groups => "精简清单",
             Self::Review => "重启后检查",
+            Self::Snapshot => "快照与还原",
         }
     }
-    fn icon(self) -> IconName {
-        match self {
-            Self::Smart => IconName::ChartPie,
-            Self::All => IconName::LayoutDashboard,
-            Self::User => IconName::User,
-            Self::System => IconName::Cpu,
-            Self::Off => IconName::Pause,
-            Self::Groups => IconName::Star,
-            Self::Review => IconName::RotateCw,
-        }
+    fn library(self) -> bool {
+        LIBRARY.contains(&self)
     }
     fn matches(self, p: &Package) -> bool {
         match self {
@@ -82,10 +71,12 @@ impl Filter {
             Self::Off => p.off,
             Self::Groups => p.batch > 0,
             Self::Review => true,
+            Self::Snapshot => false,
         }
     }
 }
 struct Desk {
+    focus: FocusHandle,
     harmony: Option<Entity<harmony_ui::Harmony>>,
     bridge: Option<Bridge>,
     devices: Vec<Device>,
@@ -113,14 +104,17 @@ struct Desk {
 }
 impl Desk {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx
-            .new(|cx| InputState::new(window, cx).placeholder("搜索名称、包名、用途、风险或建议"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、包名或建议   Ctrl+F"));
         let sub = cx.subscribe_in(&search, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.refilter(true, cx);
             }
         });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let mut view = Self {
+            focus,
             harmony: None,
             bridge: adb::find_adb().map(Bridge::new),
             devices: vec![],
@@ -475,7 +469,30 @@ impl Desk {
         })
         .detach();
     }
+    fn review_app(&self, p: &Package, effect: confirmation::Effect) -> confirmation::Item {
+        let disabling = effect == confirmation::Effect::Disable;
+        let detail = self.facts.detail(p);
+        confirmation::Item {
+            name: p.name.to_owned(),
+            package: p.id.clone(),
+            version: Some(p.version.clone()),
+            kind: if p.system {
+                "系统应用"
+            } else {
+                "第三方应用"
+            },
+            risk: disabling.then(|| assess(p, &self.facts, self.scene).risk),
+            impact: if disabling {
+                detail
+                    .map(|d| d.impact)
+                    .or_else(|| analysis::rule(&self.facts.brand, &p.id).map(|r| r.2))
+            } else {
+                None
+            },
+        }
+    }
     fn confirm(&self, op: Operation, window: &mut Window, cx: &mut Context<Self>) {
+        use confirmation::{Effect, Item, Single};
         if self.busy || self.profile.is_none() {
             return;
         }
@@ -484,76 +501,73 @@ impl Desk {
         };
         let model = data.model.clone();
         let user = data.user;
-        let id = op.id().to_owned();
-        let name = catalog::describe(&id).0;
-        let target = format!("{}   ·   {}   ·   用户 {}", model, dev.serial, user);
-        let verb = op.label();
-        let danger = matches!(op, Operation::Uninstall(_));
-        let warning = match &op {
-            Operation::Install(path, _) => {
-                let file = path.file_name().unwrap_or_default().to_string_lossy();
-                let info = if data.apps.iter().any(|p| p.id == id) {
-                    "将覆盖安装已有应用，设备可能要求确认。"
-                } else {
-                    "请确认文件来源可信，并留意设备上的安装提示。"
-                };
-                format!("{file}\n{info}\n设备可能分多步确认。等待上限为 10 分钟，请勿重复提交。")
-            }
-            Operation::Uninstall(_) => {
-                "将卸载当前用户的应用并删除其本地数据。此操作无法撤销。".to_string()
-            }
-            Operation::Enable(_) if id == "com.baidu.input_huawei" => {
-                "同时将百度输入法加入可用键盘，保留当前默认输入法。".into()
-            }
-            Operation::Enable(_) => "允许此应用及其服务重新运行。".into(),
-            Operation::Disable(_) if id == "com.baidu.input_huawei" => {
-                "移出可选键盘并停用应用。重启后系统可能重新启用应用包。".into()
-            }
-            Operation::Disable(_) => {
-                "保留应用和数据，相关功能将暂停。可在「已停用」中恢复。".into()
-            }
+        let id = op.id();
+        let installed = data.apps.iter().find(|p| p.id == id);
+        let keyboard = id == "com.baidu.input_huawei";
+        let (effect, notice) = match &op {
+            Operation::Install(..) if installed.is_some() => (
+                Effect::ReplaceApk,
+                "将覆盖已安装的应用。请核对文件来源，并在设备上确认安装。最多等待 10 分钟，请勿重复提交。",
+            ),
+            Operation::Install(..) => (
+                Effect::InstallApk,
+                "仅安装可信来源的文件。设备可能需要多次确认，最多等待 10 分钟，请勿重复提交。",
+            ),
+            Operation::Uninstall(_) => (
+                Effect::Uninstall,
+                "将卸载当前用户的应用并删除其本地数据。此操作无法撤销，请先备份。",
+            ),
+            Operation::Enable(_) if keyboard => (
+                Effect::Enable,
+                "将百度输入法重新加入可选键盘，保留当前默认输入法。",
+            ),
+            Operation::Enable(_) => (
+                Effect::Enable,
+                "允许应用及其服务重新运行，并停止跟踪此应用的停用状态。",
+            ),
+            Operation::Disable(_) if keyboard => (
+                Effect::Disable,
+                "将停用百度输入法并移出可选键盘。重启后系统可能重新启用应用包。",
+            ),
+            Operation::Disable(_) => (
+                Effect::Disable,
+                "保留应用和数据，暂停相关服务。可在「应用库」的「已停用」中重新启用。",
+            ),
+        };
+        let app = match installed {
+            Some(p) => self.review_app(p, effect),
+            None if effect == Effect::InstallApk => Item {
+                name: catalog::describe(id).0.into(),
+                package: id.into(),
+                kind: "本地 APK",
+                version: None,
+                risk: None,
+                impact: None,
+            },
+            None => return,
+        };
+        let preview = Single {
+            app,
+            effect,
+            device: format!("Android · {model} · {} · 用户 {user}", dev.serial),
+            source: if let Operation::Install(path, _) = &op {
+                Some(path.clone())
+            } else {
+                None
+            },
+            notice: notice.into(),
         };
         let action = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, cx| {
+        window.open_alert_dialog(cx, move |dialog, w, cx| {
             let (op, dev, model, action) = (op.clone(), dev.clone(), model.clone(), action.clone());
-            let title = if name.is_empty() {
-                format!("确认{verb}此应用？")
-            } else {
-                format!("{verb}「{name}」？")
-            };
-            dialog
-                .confirm()
-                .centered()
-                .width(px(480.))
-                .title(title)
-                .description(
-                    v_flex()
-                        .gap_2()
-                        .w_full()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(cx.theme().foreground)
-                                .child(id.clone()),
-                        )
-                        .child(target.clone())
-                        .child(warning.clone()),
-                )
-                .ok_text(verb)
-                .cancel_text("取消")
-                .ok_variant(if danger {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Primary
-                })
-                .on_ok(move |_, _, cx| {
-                    action
-                        .update(cx, |view, cx| {
-                            view.execute(dev.clone(), user, model.clone(), op.clone(), cx)
-                        })
-                        .ok();
-                    true
-                })
+            preview.render(dialog, w, cx).on_ok(move |_, _, cx| {
+                action
+                    .update(cx, |view, cx| {
+                        view.execute(dev.clone(), user, model.clone(), op.clone(), cx)
+                    })
+                    .ok();
+                true
+            })
         });
     }
     fn execute(
@@ -684,249 +698,146 @@ impl Desk {
                 )
         });
     }
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let info = cx.theme().info;
-        let border = cx.theme().border;
-        let mut side = v_flex()
-            .w(rems(14.5))
-            .flex_shrink_0()
-            .h_full()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(border)
-            .child(
-                h_flex()
-                    .px_5()
-                    .h(rems(4.5))
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size_9()
-                            .rounded_lg()
-                            .bg(info)
-                            .text_color(cx.theme().info_foreground)
-                            .child(Icon::new(IconName::SquareTerminal).large()),
-                    )
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("DroidDesk"),
-                    ),
-            )
-            .child(
-                div().px_3().child(
-                    Button::new("harmony")
-                        .outline()
-                        .w_full()
-                        .label("HarmonyOS · HDC")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let owner = cx.weak_entity();
-                            this.harmony =
-                                Some(cx.new(|cx| harmony_ui::Harmony::new(owner, window, cx)));
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(
-                div()
-                    .px_5()
-                    .py_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Android · ADB"),
-            );
-        let mut devs = div()
-            .id("devices")
-            .max_h(rems(8.5))
-            .overflow_y_scroll()
-            .mx_3();
-        if self.devices.is_empty() {
-            devs = devs.child(div().px_2().py_2().text_sm().child(if self.busy {
-                "检测中…"
-            } else {
-                "未连接设备"
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        use gpui_kit::assets::IconName as Glyph;
+        use workspace::{destination, section};
+        let switch = Button::new("harmony")
+            .disabled(self.busy)
+            .accessibility_label("切换到 HarmonyOS · HDC")
+            .on_click(cx.listener(|this, _, w, cx| {
+                let owner = cx.weak_entity();
+                this.harmony = Some(cx.new(|cx| harmony_ui::Harmony::new(owner, w, cx)));
+                cx.notify();
             }));
-        }
+        let mut devices = workspace::devices("ADB", self.devices.is_empty(), self.busy, cx);
         for d in &self.devices {
-            let selected = Some(d) == self.selected.as_ref();
-            let name = if selected {
-                self.data.as_ref().map_or(&d.model, |s| &s.model)
-            } else {
-                &d.model
-            };
+            let chosen = Some(d) == self.selected.as_ref();
+            let snap = self.data.as_ref().filter(|_| chosen);
+            let detail = snap.map_or_else(
+                || format!("ADB · {}", d.status()),
+                |s| format!("ADB · API {} · 用户 {}", s.api, s.user),
+            );
             let device = d.clone();
-            devs = devs.child(
-                Button::new(SharedString::from(format!("device-{}", d.serial)))
-                    .ghost()
-                    .w_full()
-                    .h(rems(3.7))
-                    .disabled(self.busy || d.state != "device")
-                    .tooltip(d.serial.clone())
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().size_2().rounded_full().bg(
-                                        if d.state == "device" {
-                                            cx.theme().success
-                                        } else {
-                                            cx.theme().warning
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(name.clone()),
-                                    )
-                                    .when(selected, |el| {
-                                        el.child(
-                                            Icon::new(IconName::Check).small().text_color(info),
-                                        )
-                                    }),
-                            )
-                            .child(div().text_xs().truncate().text_color(muted).child(
-                                if d.state == "device" {
-                                    d.serial.clone()
-                                } else {
-                                    d.status().into()
-                                },
-                            )),
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.refresh(Some(device.clone()), cx)),
-                    ),
+            devices = devices.child(
+                workspace::device(
+                    &d.serial,
+                    snap.map_or(&d.model, |s| &s.model),
+                    detail,
+                    chosen,
+                    d.state == "device",
+                    cx,
+                )
+                .disabled(self.busy || d.state != "device")
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.refresh(Some(device.clone()), cx)),
+                ),
             );
         }
-        side = side.child(devs);
-        if let Some(s) = &self.data {
-            side = side.child(
-                div()
-                    .px_5()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(muted)
-                    .truncate()
-                    .child(format!(
-                        "{}   API {}   用户 {}",
-                        s.brand.to_uppercase(),
-                        s.api,
-                        s.user
-                    )),
-            );
-        }
-        let mut filters = v_flex()
-            .gap_1()
-            .px_3()
-            .mt_3()
-            .pt_2()
-            .border_t_1()
-            .border_color(border)
+        let item = |id, icon, filter: Filter, count: Option<usize>| {
+            let library = filter == Filter::All;
+            destination(
+                id,
+                icon,
+                if library { "应用库" } else { filter.label() },
+                count.map(|n| n.to_string()),
+                self.filter == filter || (library && self.filter.library()),
+                cx,
+            )
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, w, cx| this.navigate(filter, w, cx)))
+        };
+        let archive = |id, icon, label, batches| {
+            destination(id, icon, label, None, false, cx)
+                .disabled(self.busy || self.profile.is_none())
+                .on_click(cx.listener(move |this, _, w, cx| this.open_archive(batches, w, cx)))
+        };
+        let nav = workspace::navigation(cx)
+            .child(section("应用管理", cx))
+            .child(item("smart", Glyph::ChartPie, Filter::Smart, None))
+            .child(item(
+                "library",
+                Glyph::LayoutGrid,
+                Filter::All,
+                self.data.as_ref().map(|s| s.apps.len()),
+            ))
+            .child(item(
+                "groups",
+                Glyph::ListOrdered,
+                Filter::Groups,
+                self.data
+                    .as_ref()
+                    .map(|_| self.apps().iter().filter(|p| p.batch > 0).count()),
+            ))
+            .child(section("检查与还原", cx))
             .child(
-                div()
-                    .px_2()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("应用库"),
-            );
-        for f in FILTERS {
-            let count = if f == Filter::Review {
-                self.changed_count()
+                item(
+                    "review",
+                    Glyph::ListRestart,
+                    Filter::Review,
+                    self.profile.as_ref().map(|_| self.changed_count()),
+                )
+                .tooltip("立即核对停用状态，不会重启设备或自动停用"),
+            )
+            .child(item("snapshot", Glyph::Database, Filter::Snapshot, None))
+            .child(workspace::archives(
+                archive("adb-history", Glyph::FileClock, "操作历史…", false),
+                archive("adb-results", Glyph::ListChecks, "批量结果…", true),
+                cx,
+            ));
+        let mut side = workspace::sidebar(false, switch, cx)
+            .child(devices)
+            .child(nav);
+        if let Some((free, total)) = self
+            .data
+            .as_ref()
+            .and_then(|s| s.memory)
+            .filter(|(_, total)| *total > 0)
+        {
+            let memory = if total < 1024 * 1024 {
+                format!(
+                    "{:.1} / {:.1} MiB",
+                    free as f64 / 1024.,
+                    total as f64 / 1024.
+                )
             } else {
-                self.apps().iter().filter(|p| f.matches(p)).count()
+                format!(
+                    "{:.2} / {:.2} GiB",
+                    free as f64 / 1048576.,
+                    total as f64 / 1048576.
+                )
             };
-            let chosen = self.filter == f;
-            let fg = if chosen { info } else { cx.theme().foreground };
-            filters = filters.child(
-                Button::new(("filter", f as usize))
-                    .when(f == Filter::Review, |b| {
-                        b.tooltip("立即比对当前状态，不会重启设备或自动停用")
-                    })
-                    .disabled(self.busy)
-                    .ghost()
-                    .w_full()
-                    .h_9()
-                    .accessibility_label(f.label())
-                    .aria_selected(chosen)
-                    .when(chosen, |b| b.bg(info.opacity(0.11)))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_3()
-                            .text_color(fg)
-                            .child(Icon::new(f.icon()).small())
-                            .child(div().flex_1().child(f.label()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if chosen { fg } else { muted })
-                                    .child(count.to_string()),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| this.navigate(f, w, cx))),
-            );
-        }
-        side = side.child(filters).child(div().flex_1());
-        if let Some((free, total)) = self.data.as_ref().and_then(|s| s.memory) {
             side = side.child(
                 v_flex()
                     .mx_5()
-                    .mb_4()
+                    .my_3()
                     .gap_2()
                     .text_xs()
-                    .text_color(muted)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(h_flex().justify_between().child("可用内存").child(memory))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(Icon::new(IconName::MemoryStick).small())
-                            .child("可用内存"),
-                    )
-                    .child(
-                        div()
-                            .h_1()
-                            .w_full()
-                            .rounded_full()
-                            .bg(border)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(info)
-                                    .w(relative(free as f32 / total as f32)),
-                            ),
-                    )
-                    .child(format!(
-                        "{:.2} / {:.2} GiB",
-                        free as f64 / 1048576.,
-                        total as f64 / 1048576.
-                    )),
+                        div().h_1().rounded_full().bg(cx.theme().border).child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(workspace::accent(cx))
+                                .w(relative(free as f32 / total as f32)),
+                        ),
+                    ),
             );
         }
         side.child(
             h_flex()
                 .border_t_1()
-                .border_color(border)
+                .border_color(cx.theme().border)
                 .p_2()
-                .gap_1()
+                .flex_shrink_0()
+                .justify_between()
                 .child(
                     Button::new("adb-path")
                         .small()
                         .ghost()
                         .icon(IconName::FolderOpen)
-                        .label("选择 ADB")
+                        .label("选择 ADB…")
                         .disabled(self.busy)
                         .tooltip(
                             self.bridge
@@ -941,37 +852,56 @@ impl Desk {
                         .ghost()
                         .small()
                         .icon(IconName::FileText)
-                        .label("记录")
+                        .label("会话日志…")
                         .on_click(cx.listener(|this, _, w, cx| this.log(w, cx))),
                 ),
         )
     }
+
+    fn library_tabs(&self, cx: &Context<Self>) -> Div {
+        workspace::tabs().children(LIBRARY.into_iter().map(|f| {
+            let n = self.apps().iter().filter(|p| f.matches(p)).count();
+            workspace::tab(
+                ("filter", f as usize),
+                format!("{}  {n}", f.label()),
+                self.filter == f,
+                cx,
+            )
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, w, cx| this.navigate(f, w, cx)))
+        }))
+    }
+
+    fn snapshot_page(&self, cx: &Context<Self>) -> AnyElement {
+        let (Some(s), Some(o)) = (&self.data, &self.original) else {
+            return workspace::empty(
+                "首次快照暂不可用",
+                "连接设备并完成扫描后，可在这里比对和还原应用状态。",
+                cx,
+            )
+            .into_any_element();
+        };
+        let off = s.apps.iter().filter(|p| p.off).count();
+        workspace::snapshot(o.identity(),
+            format!("{} 个应用 · 已停用 {off} 个 · {}",s.apps.len(),s.brand.to_uppercase()),
+            format!("{} · {} 个应用{}",batch::archive::local_time(o.time as i64),o.apps.len(), if o.historical {" · 已关联精简前记录"} else {""}),
+            "仅还原符合条件的启用和停用状态。新增、缺失、类型变化及受保护的应用会跳过，版本不会回退。",
+            Button::new("baseline").primary().icon(IconName::Undo).label("还原快照…")
+                .disabled(self.busy || self.profile.is_none())
+                .on_click(cx.listener(|this, _, w, cx| this.preview_original(w,cx))), cx).into_any_element()
+    }
+
     fn row(&self, p: &Package, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let smart = self.filter == Filter::Smart;
         let hint = assess(p, &self.facts, self.scene);
-        let risk_color = match hint.risk {
-            Risk::Low => cx.theme().success,
-            Risk::Optional => cx.theme().info,
-            Risk::Medium => cx.theme().warning,
-            Risk::High => cx.theme().danger,
-            Risk::Unknown => muted,
-        };
-        let color = if p.off {
-            muted
-        } else if p.batch > 0 {
-            cx.theme().warning
-        } else if p.system {
-            cx.theme().info
-        } else {
-            cx.theme().success
-        };
+        let risk_color = workspace::risk_color(hint.risk, cx);
         let background = cx.theme().muted;
         let kind = if p.system { "系统" } else { "第三方" };
         let id = p.id.clone();
         let id_copy = id.clone();
         let off = p.off;
-        let mut buttons = h_flex().w(rems(11.5)).flex_shrink_0().justify_end().gap_1();
+        let mut buttons = h_flex().w(rems(11.5)).flex_shrink_0().justify_end().gap_2();
         let app = p.clone();
         buttons = buttons.child(
             Button::new(SharedString::from(format!("adb-detail-{id}")))
@@ -1015,15 +945,19 @@ impl Desk {
                 );
             }
         } else {
-            buttons = buttons.child(div().text_xs().text_color(muted).child(if smart {
-                if hint.risk == Risk::Medium {
-                    "谨慎保留"
+            buttons = buttons.child(div().text_xs().text_color(muted).child(
+                if self.profile.is_none() {
+                    "只读"
+                } else if smart {
+                    if hint.risk == Risk::Medium {
+                        "谨慎保留"
+                    } else {
+                        "建议保留"
+                    }
                 } else {
-                    "建议保留"
-                }
-            } else {
-                "系统保护"
-            }));
+                    "系统保护"
+                },
+            ));
         }
         let meta = if p.name.is_empty() {
             if p.version.is_empty() {
@@ -1034,21 +968,10 @@ impl Desk {
         } else {
             id.clone()
         };
-        let symbol = if off {
-            IconName::Pause
-        } else if p.id.contains("read") {
-            IconName::BookOpen
-        } else if p.batch != 0 {
-            IconName::Star
-        } else if p.system {
-            IconName::Cpu
-        } else {
-            IconName::User
-        };
         h_flex()
             .id(SharedString::from(format!("row-{id}")))
             .w_full()
-            .h(rems(if smart { 5.5 } else { 4.25 }))
+            .h(rems(if smart { 4.75 } else { 3.75 }))
             .px_5()
             .border_b_1()
             .border_color(cx.theme().border)
@@ -1063,15 +986,6 @@ impl Desk {
                     .min_w_0()
                     .gap_3()
                     .pr_3()
-                    .child(
-                        h_flex()
-                            .justify_center()
-                            .size_9()
-                            .flex_shrink_0()
-                            .rounded_lg()
-                            .bg(color.opacity(0.11))
-                            .child(Icon::new(symbol).text_color(color)),
-                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -1154,82 +1068,45 @@ impl Render for Desk {
             return harmony.clone().into_any_element();
         }
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let info = cx.theme().info;
+        let snapshot = self.filter == Filter::Snapshot;
         let progress = self
             .progress
             .as_ref()
             .map(|p| p.state())
             .filter(|s| s.stage != 0 || s.waiting);
-        let title = h_flex()
-            .px_5()
-            .h(rems(4.5))
-            .flex_shrink_0()
-            .gap_2()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.filter.label()),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("adb-history")
-                    .outline()
-                    .label("操作历史…")
-                    .disabled(self.busy || self.profile.is_none())
-                    .on_click(cx.listener(|this, _, w, cx| this.open_archive(false, w, cx))),
-            )
-            .child(
-                Button::new("baseline")
-                    .outline()
-                    .icon(IconName::Undo)
-                    .label("还原快照")
-                    .disabled(
-                        self.busy
-                            || self.original.is_none()
-                            || self.data.is_none()
-                            || self.profile.is_none(),
-                    )
-                    .on_click(cx.listener(|this, _, w, cx| this.preview_original(w, cx))),
-            )
-            .child(
-                Button::new("refresh")
-                    .outline()
-                    .icon(IconName::RefreshCw)
-                    .label("刷新")
-                    .loading(self.busy)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(None, cx))),
-            )
-            .child(
+        let title = workspace::header(
+            if self.filter.library() {
+                "应用库"
+            } else {
+                self.filter.label()
+            },
+            (!snapshot && self.data.is_some()).then_some((
+                &self.search,
+                self.indices.len(),
+                self.batch_running,
+            )),
+            cx,
+        )
+        .child(
+            Button::new("refresh")
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label("刷新")
+                .loading(self.busy)
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.refresh(None, cx))),
+        )
+        .when(!snapshot && self.data.is_some(), |v| {
+            v.child(
                 Button::new("install")
-                    .with_variant(ButtonVariant::Info)
+                    .outline()
                     .icon(IconName::Plus)
-                    .label("安装 APK")
+                    .label("安装 APK…")
                     .tooltip("选择文件，或将单个 APK 拖入窗口")
                     .disabled(self.busy || self.data.is_none() || self.profile.is_none())
                     .on_click(cx.listener(|this, _, w, cx| this.choose_file(true, w, cx))),
-            );
-        let search = h_flex()
-            .px_5()
-            .pb_4()
-            .gap_3()
-            .flex_shrink_0()
-            .child(
-                div().flex_1().child(
-                    Input::new(&self.search)
-                        .disabled(self.batch_running)
-                        .prefix(Icon::new(IconName::Search).small().text_color(muted))
-                        .cleanable(true),
-                ),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(format!("{} 项", self.indices.len())),
-            );
+        });
         let columns = h_flex()
             .px_5()
             .h_9()
@@ -1238,36 +1115,38 @@ impl Render for Desk {
             .text_color(muted)
             .text_xs()
             .child(self.check_header(cx))
-            .child(div().flex_1().child("应用 / 包名"))
+            .child(div().flex_1().child(if self.filter == Filter::Smart {
+                "应用 / 包名 / 用途"
+            } else {
+                "应用 / 包名"
+            }))
             .child(div().w(rems(5.5)).child(if self.filter == Filter::Smart {
-                "风险"
+                "停用风险"
             } else {
                 "类型"
             }))
             .child(div().w(rems(5.5)).child("状态"))
             .child(div().w(rems(11.5)).text_right().child("操作"));
-        let body = if self.indices.is_empty() {
-            let msg = if self.busy {
-                "正在读取…"
-            } else if self.filter == Filter::Review && self.profile.is_none() {
-                &self.status
+        let body = if snapshot {
+            self.snapshot_page(cx)
+        } else if self.indices.is_empty() {
+            let (label, msg) = if self.busy {
+                ("正在读取设备", self.status.as_str())
+            } else if self.data.is_none()
+                || (self.filter == Filter::Review && self.profile.is_none())
+            {
+                ("设备尚未就绪", self.status.as_str())
             } else if self.filter == Filter::Review && self.changed_count() == 0 {
-                "没有发现需要重新停用的应用"
-            } else if self.data.is_some() {
-                "没有匹配的应用"
+                ("未发现重新启用的应用", "当前没有需要重新停用的应用。")
+            } else if self.only_suggested && self.search.read(cx).value().is_empty() {
+                (
+                    "当前场景暂无建议",
+                    "选择「显示全部」查看所有应用的风险和用途。",
+                )
             } else {
-                &self.status
+                ("没有匹配的应用", "请更换关键词或筛选条件。")
             };
-            v_flex()
-                .flex_1()
-                .px_6()
-                .justify_center()
-                .items_center()
-                .gap_3()
-                .text_color(muted)
-                .child(Icon::new(IconName::Inbox).with_size(px(40.)))
-                .child(msg.to_string())
-                .into_any_element()
+            workspace::empty(label, msg, cx).into_any_element()
         } else {
             let list = uniform_list(
                 "packages",
@@ -1296,75 +1175,55 @@ impl Render for Desk {
                 ))
                 .into_any_element()
         };
-        let footer = h_flex()
-            .flex_shrink_0()
-            .h_10()
-            .px_5()
-            .gap_2()
-            .border_t_1()
-            .border_color(border)
-            .text_xs()
-            .text_color(if self.error { cx.theme().danger } else { muted })
-            .child(
-                Icon::new(if self.error {
-                    IconName::CircleAlert
-                } else {
-                    IconName::Info
+        let footer = workspace::footer(&self.status, self.error, cx);
+        workspace::shell(
+            &self.focus,
+            (!snapshot && self.data.is_some() && !self.batch_running).then_some(&self.search),
+            cx,
+        )
+        .on_drop(cx.listener(Self::drop_apk))
+        .child(self.sidebar(cx))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(title)
+                .when_some(progress, |v, s| v.child(self.progress_bar(s, cx)))
+                .when(self.filter == Filter::Smart && self.data.is_some(), |v| {
+                    v.child(self.smart_bar(cx))
                 })
-                .small(),
-            )
-            .child(div().flex_1().truncate().child(self.status.clone()))
-            .child(
-                Button::new("adb-results")
-                    .outline()
-                    .small()
-                    .label("批量结果…")
-                    .disabled(self.busy || self.profile.is_none())
-                    .on_click(cx.listener(|this, _, w, cx| this.open_archive(true, w, cx))),
-            )
-            .when(self.data.is_some(), |s| {
-                s.child(div().text_color(info).child("ADB 已连接"))
-            });
-        h_flex()
-            .items_stretch()
-            .on_drop(cx.listener(Self::drop_apk))
-            .size_full()
-            .text_sm()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.sidebar(cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(title)
-                    .when_some(progress, |v, s| v.child(self.progress_bar(s, cx)))
-                    .when(self.filter == Filter::Smart, |v| {
-                        v.child(self.smart_bar(cx))
-                    })
-                    .when(self.filter == Filter::Groups, |v| {
-                        v.child(self.group_tabs(cx))
-                    })
-                    .when(self.filter == Filter::Review, |v| {
-                        v.child(self.review_summary(cx))
-                    })
-                    .child(search)
-                    .when(!progress.is_some_and(|s| s.waiting), |v| {
-                        v.child(self.batch_bar(cx))
-                    })
-                    .child(columns)
-                    .child(body)
-                    .child(footer),
-            )
-            .into_any_element()
+                .when(self.filter == Filter::Groups && self.data.is_some(), |v| {
+                    v.child(self.group_tabs(cx))
+                })
+                .when(self.filter == Filter::Review && self.data.is_some(), |v| {
+                    v.child(self.review_summary(cx))
+                })
+                .when(self.filter.library() && self.data.is_some(), |v| {
+                    v.child(self.library_tabs(cx))
+                })
+                .when(!snapshot && !self.indices.is_empty(), |v| v.child(columns))
+                .child(body)
+                .when(
+                    (!self.checked.is_empty() || self.batch_running)
+                        && !progress.is_some_and(|s| s.waiting),
+                    |v| v.child(self.batch_bar(cx)),
+                )
+                .when(snapshot || self.data.is_some(), |v| v.child(footer)),
+        )
+        .into_any_element()
     }
 }
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-f",
+                workspace::FindApp,
+                Some("Workspace"),
+            )]);
             gpui_kit::component::set_locale("zh-CN");
             Theme::update(cx, |t| t.font_family = "Microsoft YaHei UI".into());
             cx.on_window_closed(|cx, _| {

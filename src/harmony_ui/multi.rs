@@ -189,7 +189,7 @@ impl Harmony {
         )
     }
     pub(super) fn batch_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = h_flex().flex_shrink_0().gap_3().px_5().pb_3().text_sm();
+        let bar = workspace::batch_bar(cx);
         if let Some(batch) = self.batch.as_ref().filter(|b| !b.finished) {
             let total = batch.plan.apps.len();
             let done = batch.entries.len();
@@ -217,32 +217,22 @@ impl Harmony {
         let count = self.checked.len();
         let restore = self.scope == Scope::Recoverable;
         bar.child(
+            Button::new("hdc-uncheck")
+                .ghost()
+                .small()
+                .label("清空选择")
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.checked.clear();
+                    cx.notify()
+                })),
+        )
+        .child(
             div()
                 .flex_1()
-                .text_color(cx.theme().muted_foreground)
-                .child(if count == 0 {
-                    if self.scope == Scope::Smart {
-                        "仅建议项可勾选，确认后才会卸载".into()
-                    } else {
-                        format!("可选 {} 项，勾选后批量操作", self.eligible().count())
-                    }
-                } else {
-                    format!("已选 {count} 项")
-                }),
+                .text_color(workspace::accent(cx))
+                .child(format!("已选 {count} 项")),
         )
-        .when(count > 0, |bar| {
-            bar.child(
-                Button::new("hdc-uncheck")
-                    .ghost()
-                    .small()
-                    .label("清空选择")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.checked.clear();
-                        cx.notify()
-                    })),
-            )
-        })
         .child(
             Button::new("hdc-batch")
                 .outline()
@@ -260,69 +250,48 @@ impl Harmony {
     }
     fn confirm_batch(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = self.plan() else { return };
+        use confirmation::{Batch as Preview, Effect};
+        let (effect, verb, note) = if plan.recheck {
+            (
+                Effect::Uninstall,
+                "批量重新卸载",
+                "这些应用可能由系统或用户恢复，请确认不再需要。将请求保留数据，但无法保证数据保留或应用可恢复，请先备份。",
+            )
+        } else if plan.restore {
+            (
+                Effect::Restore,
+                "批量恢复",
+                "将逐项打开手机设置并恢复应用。请保持手机解锁，勿触碰屏幕。恢复应用不保证找回数据。",
+            )
+        } else {
+            (
+                Effect::Uninstall,
+                "批量卸载",
+                "将请求系统保留数据。数据可能丢失，应用也可能无法恢复，请先备份。",
+            )
+        };
+        let preview = Preview {
+            device: format!("HarmonyOS · {}", plan.target_label()),
+            effect,
+            verb,
+            skipped: 0,
+            apps: plan
+                .apps
+                .iter()
+                .map(|b| self.review_app(b, effect))
+                .collect(),
+            notice: note.into(),
+        };
         let owner = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, w, cx| {
             let owner = owner.clone();
             let approved = plan.clone();
-            let verb = plan.verb();
-            let note = if plan.recheck {
-                "这些应用曾卸载，现已重新出现，可能由用户手动恢复。请确认仍不需要它们。将逐项卸载并请求保留数据，数据可能丢失，请先备份。"
-            }else if plan.restore {
-                "将逐项打开手机设置并恢复。请保持屏幕解锁，不要触碰手机。恢复应用不保证找回数据。"
-            } else {
-                "将按下列顺序卸载并请求保留数据。数据可能丢失，应用也可能无法恢复，请先备份。"
-            };
-            dialog
-                .confirm()
-                .centered()
-                .width(w.rem_size() * 36.)
-                .title(format!("批量{verb} {} 个应用？", plan.apps.len()))
-                .description(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(plan.target_label())
-                        .child(note)
-                        .child(
-                            div()
-                                .id("hdc-batch-preview")
-                                .max_h(rems(13.))
-                                .overflow_y_scroll()
-                                .children(plan.apps.iter().map(|app| {
-                                    v_flex()
-                                        .py_2()
-                                        .border_t_1()
-                                        .border_color(cx.theme().border)
-                                        .child(
-                                            div()
-                                                .text_color(cx.theme().foreground)
-                                                .child(app.label.clone()),
-                                        )
-                                        .child(div().text_xs().child(app.id.clone()))
-                                        .when(!plan.restore, |v| {
-                                            v.child(div().text_xs().child(app.removal_warning()))
-                                        })
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .child("每项完成后核验。可中途停止，已完成的操作不会回滚。"),
-                        ),
-                )
-                .ok_text(format!("批量{verb}"))
-                .cancel_text("取消")
-                .ok_variant(if plan.restore {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Danger
-                })
-                .on_ok(move |_, _, cx| {
-                    owner
-                        .update(cx, |this, cx| this.start_batch(approved.clone(), cx))
-                        .ok();
-                    true
-                })
+            preview.render(dialog, w, cx).on_ok(move |_, _, cx| {
+                owner
+                    .update(cx, |this, cx| this.start_batch(approved.clone(), cx))
+                    .ok();
+                true
+            })
         });
     }
     fn start_batch(&mut self, plan: Plan, cx: &mut Context<Self>) {
@@ -464,8 +433,8 @@ impl Harmony {
     }
     pub(super) fn show_results(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(batch) = &self.batch else { return };
-        let summary = batch.summary();
-        let target = batch.plan.target_label();
+        use crate::archive_ui::{Content, Item, Journal, Report};
+        let stopped = batch.entries.len() < batch.plan.apps.len();
         let rows = batch
             .plan
             .apps
@@ -477,47 +446,37 @@ impl Harmony {
                     .get(i)
                     .map(Entry::detail)
                     .unwrap_or(("未执行", "批次已停止。"));
-                (
-                    format!("{} · {} · {}", i + 1, status, app.label),
-                    app.id.clone(),
-                    detail.to_owned(),
-                )
+                Item {
+                    name: app.label.clone(),
+                    package: app.id.clone(),
+                    operation: batch.plan.verb().into(),
+                    status: status.into(),
+                    detail: detail.into(),
+                    version: app.flags.as_ref().map(|f| f.version.to_string()),
+                    time: String::new(),
+                    source: String::new(),
+                }
             })
-            .collect::<Vec<_>>();
-        window.open_dialog(cx, move |dialog, w, cx| {
-            dialog
-                .centered()
-                .width(w.rem_size() * 38.)
-                .title("最近一次批量结果")
-                .child(div().text_sm().child(target.clone()))
-                .child(div().text_sm().child(summary.clone()))
-                .child(
-                    div()
-                        .id("hdc-batch-results")
-                        .max_h(rems(19.))
-                        .overflow_y_scroll()
-                        .children(rows.iter().map(|(name, id, detail)| {
-                            v_flex()
-                                .gap_1()
-                                .py_2()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(id.clone()),
-                                )
-                                .child(div().text_sm().child(detail.clone()))
-                        })),
-                )
-        });
+            .collect();
+        let title = format!(
+            "最近一次批量{} · {}",
+            batch.plan.verb(),
+            if stopped { "已停止" } else { "已结束" }
+        );
+        Journal {
+            device: batch.plan.target_label(),
+            baseline: self.store.as_ref().map_or_else(
+                || "首次快照暂不可用".into(),
+                |s| format!("首次快照 · {}", s.summary()),
+            ),
+            warning: batch.warning.clone().unwrap_or_default(),
+            content: Content::Batches(vec![Report {
+                title,
+                note: String::new(),
+                rows,
+            }]),
+        }
+        .open(window, cx);
     }
 }
 

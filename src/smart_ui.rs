@@ -1,5 +1,5 @@
 use super::*;
-mod diff;
+pub(crate) mod diff;
 use analysis::{Delta, SCENES};
 impl Desk {
     pub(super) fn suggest(&self, p: &Package) -> bool {
@@ -13,19 +13,13 @@ impl Desk {
             && (self.filter != Filter::Smart || self.suggest(p))
     }
     pub(super) fn smart_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let info = cx.theme().info;
         let n = self.apps().iter().filter(|p| self.suggest(p)).count();
         let mut tabs = h_flex().gap_1();
         for (i, scene) in SCENES.iter().enumerate() {
             let selected = i == self.scene;
             tabs = tabs.child(
-                Button::new(("scene", i))
-                    .small()
-                    .ghost()
-                    .label(*scene)
-                    .aria_selected(selected)
+                workspace::tab(("scene", i), *scene, selected, cx)
                     .disabled(self.busy)
-                    .when(selected, |b| b.bg(info.opacity(0.13)).text_color(info))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.scene = i;
                         this.checked.clear();
@@ -33,24 +27,16 @@ impl Desk {
                     })),
             );
         }
-        let note = if let Some(o) = &self.original {
-            let source = if o.historical {
-                "已关联精简前记录"
-            } else {
-                "首次快照已保存"
-            };
+        let note = if self.profile.is_some() {
             let running = self
                 .facts
                 .processes
                 .as_ref()
                 .map(|s| format!("{} 个进程关联包", s.len()))
                 .unwrap_or("进程采样不可用".into());
-            format!(
-                "{source} · {} 项   /   {running}   /   仅低风险和当前场景可选项可勾选",
-                o.apps.len()
-            )
+            format!("{running} · 仅可勾选低风险项和当前场景的按需项，确认后停用。")
         } else {
-            "连接并解锁设备后自动建立首次快照".into()
+            "当前为只读模式，请核对设备档案后刷新。".into()
         };
         v_flex()
             .px_5()
@@ -165,17 +151,12 @@ impl Desk {
             return;
         };
         let viewer = cx.new(|_| diff::Viewer::new(o, s, &d));
-        let head = format!(
-            "{} · 用户 {} · 首次快照 {} 项 → 当前 {} 项",
-            s.model,
-            s.user,
+        let head = format!("Android · {} · {} · 用户 {}", s.model, dev.serial, s.user);
+        let identity = format!(
+            "首次快照 · {} · {} 个应用　当前设备 · {} 个应用",
+            batch::archive::local_time(o.time as i64),
             o.apps.len(),
             s.apps.len()
-        );
-        let identity = format!(
-            "{} · {}",
-            dev.serial,
-            batch::archive::local_time(o.time as i64)
         );
         let summary = format!(
             "拟启用 {}　拟停用 {}　保护跳过 {}",
@@ -189,45 +170,45 @@ impl Desk {
         } else {
             "以首次连接时的启停状态为准，包含手动改动。"
         };
-        w.open_alert_dialog(cx, move |dialog, _, cx| {
+        let mut note = format!("{note} 仅还原启停状态，不安装、卸载或回退版本，不恢复应用数据。");
+        if d.enable.iter().any(|id| id == "com.baidu.input_huawei") {
+            note.push_str("百度键盘将重新加入可选输入法。");
+        } else if d.disable.iter().any(|id| id == "com.baidu.input_huawei") {
+            note.push_str("将同步停用百度键盘，默认输入法受保护。");
+        }
+        let preview = confirmation::Restore {
+            device: head,
+            baseline: identity,
+            viewer,
+            summary,
+            note,
+        };
+        w.open_alert_dialog(cx, move |dialog, w, cx| {
             let action = weak.clone();
             let approved = d.clone();
             let frozen = plan.clone();
-            dialog
-                .centered()
-                .width(px(704.))
-                .title("快照差异")
-                .description(v_flex().gap_2().w_full()
-                    .child(div().text_color(cx.theme().foreground).child(head.clone()))
-                    .child(div().text_xs().child(identity.clone()))
-                    .child(div().text_xs().child(format!("{note} 箭头从基准指向当前。")))
-                    .child(viewer.clone())
-                    .child(div().text_color(cx.theme().foreground).child(summary.clone()))
-                    .child(div().text_xs().child("筛选只影响显示。一键还原处理全部可还原的启停项，不安装、卸载或回退版本和数据。")))
-                .show_cancel(count > 0)
-                .cancel_text("取消")
-                .ok_text(if count==0{"关闭".to_owned()}else{format!("一键还原 {count} 项")})
-                .on_ok(move |_, _, cx| {
-                    if count > 0 {
-                        action
-                            .update(cx, |v, cx| {
-                                if v.busy {
-                                    return;
-                                }
-                                let mut ids = approved.enable.clone();
-                                ids.extend(approved.disable.clone());
-                                v.dispatch_batch(
-                                    Mode::Restore,
-                                    ids,
-                                    approved.disable.iter().cloned().collect(),
-                                    true, frozen.clone(),
-                                    cx,
-                                )
-                            })
-                            .ok();
-                    }
-                    true
-                })
+            preview.render(dialog, w, cx).on_ok(move |_, _, cx| {
+                if count > 0 {
+                    action
+                        .update(cx, |v, cx| {
+                            if v.busy {
+                                return;
+                            }
+                            let mut ids = approved.enable.clone();
+                            ids.extend(approved.disable.clone());
+                            v.dispatch_batch(
+                                Mode::Restore,
+                                ids,
+                                approved.disable.iter().cloned().collect(),
+                                true,
+                                frozen.clone(),
+                                cx,
+                            )
+                        })
+                        .ok();
+                }
+                true
+            })
         });
     }
 }

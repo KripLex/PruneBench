@@ -63,9 +63,24 @@ pub(crate) struct History {
 
 pub(crate) struct Preview {
     pub restore: Vec<Bundle>,
-    pub skipped: Vec<String>,
-    pub added: Vec<String>,
-    pub changes: Vec<String>,
+    pub skipped: Vec<(String, String, &'static str)>,
+    pub added: Vec<(String, String)>,
+    pub changes: Vec<ChangedApp>,
+}
+
+pub(crate) struct ChangedApp {
+    pub label: String,
+    pub package: String,
+    pub fields: Vec<FieldChange>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FieldChange {
+    Version(u64, u64),
+    Enabled(bool, bool),
+    System(bool, bool),
+    Preinstalled(bool, bool),
+    Kind(u32, u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,24 +145,29 @@ impl Baseline {
                 if let Some(f) = &app.flags {
                     let mut reasons = vec![];
                     if f.version != saved.version {
-                        reasons.push(format!("版本代码 {} → {}", saved.version, f.version))
+                        reasons.push(FieldChange::Version(saved.version, f.version))
                     }
                     if f.enabled != saved.enabled {
-                        reasons.push("启用状态变化".into())
+                        reasons.push(FieldChange::Enabled(saved.enabled, f.enabled))
                     }
-                    if f.kind != saved.kind
-                        || f.preinstalled != saved.preinstalled
-                        || f.system != saved.system
-                    {
-                        reasons.push("应用类型变化".into())
+                    if f.kind != saved.kind {
+                        reasons.push(FieldChange::Kind(saved.kind, f.kind))
+                    }
+                    if f.preinstalled != saved.preinstalled {
+                        reasons.push(FieldChange::Preinstalled(
+                            saved.preinstalled,
+                            f.preinstalled,
+                        ))
+                    }
+                    if f.system != saved.system {
+                        reasons.push(FieldChange::System(saved.system, f.system))
                     }
                     if !reasons.is_empty() {
-                        delta.changes.push(format!(
-                            "{} · {} · {}",
-                            app.label,
-                            id,
-                            reasons.join(" · ")
-                        ))
+                        delta.changes.push(ChangedApp {
+                            label: app.label.clone(),
+                            package: id.clone(),
+                            fields: reasons,
+                        })
                     }
                 }
                 continue;
@@ -166,11 +186,11 @@ impl Baseline {
             };
             delta
                 .skipped
-                .push(format!("{} · {id} · {reason}", saved.label));
+                .push((saved.label.clone(), id.clone(), reason));
         }
         for app in apps {
             if !self.apps.contains_key(&app.id) {
-                delta.added.push(format!("{} · {}", app.label, app.id))
+                delta.added.push((app.label.clone(), app.id.clone()))
             }
         }
         delta
@@ -552,6 +572,9 @@ mod tests {
         let store = Store::load_at(dir.path(), &t, &apps, true, None).unwrap();
         let mut changed = app("e");
         changed.flags.as_mut().unwrap().version = 10;
+        changed.flags.as_mut().unwrap().enabled = false;
+        changed.flags.as_mut().unwrap().kind = 1;
+        changed.flags.as_mut().unwrap().preinstalled = false;
         let delta = store.first.diff(
             &[changed, app("g")],
             &["a", "b", "c", "d", "e", "g"].map(missing),
@@ -559,6 +582,15 @@ mod tests {
         assert_eq!(delta.restore, [missing("a")]);
         assert_eq!(delta.skipped.len(), 4);
         assert_eq!(delta.changes.len(), 1);
+        assert_eq!(
+            delta.changes[0].fields,
+            [
+                FieldChange::Version(7, 10),
+                FieldChange::Enabled(true, false),
+                FieldChange::Kind(0, 1),
+                FieldChange::Preinstalled(true, false),
+            ]
+        );
         assert_eq!(delta.added.len(), 1);
         for op in [
             Action::Remove(app("a")),

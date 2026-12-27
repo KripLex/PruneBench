@@ -52,11 +52,6 @@ impl Desk {
     ) -> impl IntoElement + use<> {
         let waiting = s.waiting;
         let total = STAGES.len();
-        let color = if waiting {
-            cx.theme().warning
-        } else {
-            cx.theme().info
-        };
         let message = if s.cancelled {
             "正在停止，等待当前查询返回…".to_owned()
         } else if waiting {
@@ -69,60 +64,27 @@ impl Desk {
             };
             format!("正在{}　{}/{total}{count}", STAGES[s.stage - 1], s.stage)
         };
-        v_flex()
-            .mx_5()
-            .mb_2()
-            .gap_2()
-            .flex_shrink_0()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(color.opacity(0.1))
-                    .child(
-                        Icon::new(if waiting {
-                            IconName::CircleAlert
-                        } else {
-                            IconName::RefreshCw
-                        })
-                        .small()
-                        .text_color(color),
-                    )
-                    .child(div().flex_1().child(message))
-                    .child(
-                        Button::new("adb-stop-scan")
-                            .small()
-                            .outline()
-                            .label(if waiting {
-                                "取消等待"
-                            } else {
-                                "停止扫描"
-                            })
-                            .disabled(s.cancelled || s.stage == total)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if let Some(task) = &view.progress {
-                                    task.stop();
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(s.stage > 0, |v| {
-                v.child(
-                    div()
-                        .h_1()
-                        .rounded_full()
-                        .bg(cx.theme().border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .bg(color)
-                                .w(relative(s.stage as f32 / total as f32)),
-                        ),
-                )
+        let stop = Button::new("adb-stop-scan")
+            .small()
+            .outline()
+            .label(if waiting {
+                "取消等待"
+            } else {
+                "停止扫描"
             })
+            .disabled(s.cancelled || s.stage == total)
+            .on_click(cx.listener(|view, _, _, cx| {
+                if let Some(task) = &view.progress {
+                    task.stop();
+                }
+                cx.notify();
+            }));
+        workspace::scan_progress(
+            message,
+            (s.stage > 0).then_some((s.stage, total)),
+            waiting,
+            stop,
+            cx,
+        )
     }
 }

@@ -11,11 +11,13 @@ impl Desk {
         if self.busy {
             return;
         }
+        if !self.filter.library() || !filter.library() {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.checked.clear();
         self.filter = filter;
         self.group = 0;
         self.only_suggested = false;
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.refilter(true, cx);
         if matches!(filter, Filter::Review | Filter::Smart) {
             self.refresh(None, cx);
@@ -73,7 +75,7 @@ impl Desk {
         )
     }
     pub(super) fn group_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut tabs = h_flex().px_5().pb_3().flex_shrink_0().gap_1();
+        let mut tabs = workspace::tabs();
         for (group, label) in ["四批合计", "第一批", "第二批", "第三批", "第四批"]
             .iter()
             .enumerate()
@@ -85,20 +87,19 @@ impl Desk {
                 .filter(|p| p.batch != 0 && (group == 0 || p.batch == group))
                 .count();
             let active = self.group == group;
-            let info = cx.theme().info;
             tabs = tabs.child(
-                Button::new(("batch-tab", group as usize))
-                    .small()
-                    .ghost()
-                    .label(format!("{label}  {n}"))
-                    .aria_selected(active)
-                    .disabled(self.busy)
-                    .when(active, |b| b.bg(info.opacity(0.12)).text_color(info))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.group = group;
-                        this.checked.clear();
-                        this.refilter(true, cx);
-                    })),
+                workspace::tab(
+                    ("batch-tab", group as usize),
+                    format!("{label}  {n}"),
+                    active,
+                    cx,
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.group = group;
+                    this.checked.clear();
+                    this.refilter(true, cx);
+                })),
             );
         }
         tabs
@@ -126,7 +127,7 @@ impl Desk {
         batch::plan(self.apps(), &self.indices, &self.checked, mode)
     }
     pub(super) fn batch_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let bar = h_flex().px_5().h_10().flex_shrink_0().gap_2();
+        let bar = workspace::batch_bar(cx);
         if self.batch_running {
             return bar
                 .child(
@@ -157,28 +158,21 @@ impl Desk {
         }
         let review = self.filter == Filter::Review;
         let n = self.checked.len();
-        let total = self.selectable().len();
         let on = self.planned(Mode::Disable).len();
         let off = self.planned(Mode::Restore).len();
-        let all = n == total && n > 0;
         let disabled = self.busy || self.profile.is_none();
         bar.child(
             Button::new("choose-visible")
                 .small()
                 .ghost()
-                .disabled(self.busy || total == 0)
-                .label(if all {
-                    "取消全选"
-                } else {
-                    "全选可操作项"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.select_visible(!all, cx))),
+                .disabled(self.busy)
+                .label("清空选择")
+                .on_click(cx.listener(|this, _, _, cx| this.select_visible(false, cx))),
         )
         .child(
             div()
                 .flex_1()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(workspace::accent(cx))
                 .child(format!("已选 {n} 项")),
         )
         .when(review, |el| {
@@ -231,94 +225,65 @@ impl Desk {
         if n == 0 {
             return;
         }
-        let target = format!(
-            "{}    ·    {}    ·    用户 {}",
-            s.model, device.serial, s.user
-        );
-        let skip = self.checked.len() - n;
-        let label = if mode == Mode::Disable && self.filter == Filter::Review {
-            "重新停用"
-        } else {
-            mode.label()
-        };
-        let note = match mode {
-            Mode::Disable => "保留应用数据。相关服务将停止，之后可以恢复。",
-            Mode::Restore => "重新启用所选应用，并从重启检查记录中移除。",
-            Mode::Keep => "仅从本机检查记录中移除这些应用，不修改设备。",
-        };
-        let note = if skip > 0 {
-            format!("{note} 已跳过 {skip} 个状态相符的应用。")
-        } else {
-            note.into()
-        };
+        use confirmation::{Batch, Effect};
         let Some(plan) = batch::Approval::capture(device, s, &ids) else {
             return;
         };
-        let ime = ids.iter().any(|p| p == "com.baidu.input_huawei") && mode != Mode::Keep;
+        let (effect, verb, mut note) = match mode {
+            Mode::Disable if self.filter == Filter::Review => (
+                Effect::Disable,
+                "重新停用",
+                "这些应用可能由系统或用户重新启用。请确认仍要停用，应用和数据会保留。".to_owned(),
+            ),
+            Mode::Disable => (
+                Effect::Disable,
+                "批量停用",
+                "暂停相关服务，保留应用和数据。之后可以重新启用。".to_owned(),
+            ),
+            Mode::Restore => (
+                Effect::Enable,
+                "批量恢复",
+                "重新启用清单中的应用，并将它们移出重启检查记录。".to_owned(),
+            ),
+            Mode::Keep => (
+                Effect::Keep,
+                "保留启用",
+                "仅从本机的重启检查记录中移除这些应用，设备上的启用状态不变。".to_owned(),
+            ),
+        };
+        if ids.iter().any(|p| p == "com.baidu.input_huawei") {
+            match mode {
+                Mode::Disable => note.push_str("将同步停用百度键盘，默认输入法受保护。"),
+                Mode::Restore => note.push_str("百度键盘将重新加入可选输入法。"),
+                Mode::Keep => {}
+            }
+        }
+        let preview = Batch {
+            device: format!(
+                "Android · {} · {} · 用户 {}",
+                s.model, device.serial, s.user
+            ),
+            effect,
+            verb,
+            skipped: self.checked.len() - n,
+            apps: plan
+                .apps
+                .iter()
+                .map(|p| self.review_app(p, effect))
+                .collect(),
+            notice: note,
+        };
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, cx| {
+        window.open_alert_dialog(cx, move |dialog, w, cx| {
             let (weak, approved) = (weak.clone(), ids.clone());
             let frozen = plan.clone();
-            dialog
-                .confirm()
-                .centered()
-                .width(px(540.))
-                .title(format!("确认{label} {n} 个应用？"))
-                .description(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(target.clone())
-                        .child(note.clone())
-                        .when(ime, |el| {
-                            el.child(if mode == Mode::Disable {
-                                "将同步停用百度键盘。默认输入法受保护。"
-                            } else {
-                                "百度键盘将重新加入可选输入法。"
-                            })
-                        })
-                        .child(
-                            div()
-                                .id("batch-preview")
-                                .max_h(rems(13.))
-                                .overflow_y_scroll()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .children(plan.apps.iter().map(|p| {
-                                    let id = &p.id;
-                                    let (name, _) = catalog::describe(id);
-                                    v_flex()
-                                        .py_1()
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                        .when(!name.is_empty(), |r| {
-                                            r.child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(name),
-                                            )
-                                        })
-                                        .child(div().text_xs().child(format!(
-                                            "{id} · 版本代码 {}",
-                                            if p.version.is_empty() {
-                                                "未知"
-                                            } else {
-                                                &p.version
-                                            }
-                                        )))
-                                })),
-                        ),
-                )
-                .ok_text(label)
-                .cancel_text("取消")
-                .on_ok(move |_, _, cx| {
-                    weak.update(cx, |this, cx| {
-                        this.begin_batch(mode, approved.clone(), frozen.clone(), cx)
-                    })
-                    .ok();
-                    true
+            preview.render(dialog, w, cx).on_ok(move |_, _, cx| {
+                weak.update(cx, |this, cx| {
+                    this.begin_batch(mode, approved.clone(), frozen.clone(), cx)
                 })
+                .ok();
+                true
+            })
         });
     }
     fn begin_batch(

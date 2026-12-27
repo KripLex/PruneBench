@@ -18,17 +18,11 @@ impl Harmony {
         .any(|s| s.to_lowercase().contains(q))
     }
     pub(super) fn smart_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let info = cx.theme().info;
         let count = self.apps.iter().filter(|b| self.suggest(b)).count();
         let mut scenes = h_flex().gap_1();
         for (i, &name) in SCENES.iter().enumerate() {
             scenes = scenes.child(
-                Button::new(("hdc-scene", i))
-                    .small()
-                    .ghost()
-                    .label(name)
-                    .aria_selected(self.scene == i)
-                    .when(self.scene == i, |b| b.bg(info.opacity(0.13)))
+                workspace::tab(("hdc-scene", i), name, self.scene == i, cx)
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.scene = i;
@@ -53,7 +47,7 @@ impl Harmony {
                 });
             let allowed = self.apps.iter().filter(|a| a.allowed()).count();
             format!(
-                "用户权限通过 {allowed} 项 · {running} · 内存采样含交换部分，不代表可节省的内存。"
+                "权限通过 {allowed} 项 · {running} · 仅可勾选建议项，确认后卸载。PSS 含交换部分，不代表可节省的内存。"
             )
         };
         v_flex()
@@ -89,13 +83,7 @@ impl Harmony {
     pub(super) fn smart_row(&self, b: &Bundle, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let a = self.facts.assess(b, self.scene);
-        let color = match a.risk {
-            Risk::Low => cx.theme().success,
-            Risk::Optional => cx.theme().info,
-            Risk::Medium => cx.theme().warning,
-            Risk::High => cx.theme().danger,
-            Risk::Unknown => muted,
-        };
+        let color = workspace::risk_color(a.risk, cx);
         let choice = if !b.allowed() {
             "只读"
         } else if a.priority > 0 {
@@ -118,9 +106,12 @@ impl Harmony {
             .w_full()
             .px_5()
             .gap_2()
-            .h(rems(5.75))
+            .h(rems(4.75))
             .border_b_1()
             .border_color(cx.theme().border)
+            .when(self.checked.contains(&b.id), |r| {
+                r.bg(cx.theme().info.opacity(0.075))
+            })
             .hover(|v| v.bg(cx.theme().muted))
             .child(self.row_check(b, cx))
             .child(
@@ -215,47 +206,26 @@ impl Harmony {
             _ if !b.allowed() => "受保护或权限未核实",
             _ => "用户标记允许卸载，不保证可恢复",
         };
-        let decision = format!("{} · {} · {}", a.risk.text(), SCENES[self.scene], a.reason);
-        let note = format!("{activity}{memory} · {permission}");
-        w.open_dialog(cx, move |dialog, w, cx| {
-            let field = |name: &'static str, content: String| {
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .w_20()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(name),
-                    )
-                    .child(div().flex_1().min_w_0().child(content))
-            };
-            dialog
-                .centered()
-                .width(w.rem_size() * 36.)
-                .title(label.clone())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(id.clone()),
-                )
-                .child(
-                    div()
-                        .id("hdc-detail")
-                        .max_h(rems(22.))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .child(field("主要用途", a.rule.purpose.into()))
-                        .child(field("卸载影响", a.rule.impact.into()))
-                        .child(field("风险判断", decision.clone()))
-                        .child(field("精简建议", a.rule.tip.into()))
-                        .child(field("设备采样", note.clone()))
-                        .child(field("模块依赖", dependencies.clone())),
-                )
-        });
+        let meta = b.flags.as_ref().map_or_else(
+            || "预装应用 · 版本未知".into(),
+            |flags| format!("预装应用 · 版本代码 {}", flags.version),
+        );
+        panels::Detail {
+            name: label,
+            package: id,
+            meta,
+            risk: a.risk,
+            scene: SCENES[self.scene],
+            decision: a.reason,
+            fields: vec![
+                ("主要用途", a.rule.purpose.into()),
+                ("卸载影响", a.rule.impact.into()),
+                ("精简建议", a.rule.tip.into()),
+                ("设备采样", format!("{activity}{memory}")),
+                ("卸载权限", permission.into()),
+                ("模块依赖", dependencies),
+            ],
+        }
+        .open(w, cx);
     }
 }

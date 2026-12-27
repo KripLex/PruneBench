@@ -66,77 +66,37 @@ impl Desk {
         } else {
             "当前场景不推荐停用。"
         };
-        let risk = if a.risk == Risk::Unknown {
-            "待核实"
-        } else {
-            a.risk.text()
-        };
-        let base = d
-            .map(|d| {
-                if d.risk == Risk::Unknown {
-                    "待核实"
-                } else {
-                    d.risk.text()
-                }
-            })
-            .unwrap_or(risk);
-        let risk_text = if base != risk {
-            format!("基础{base} · 当前{risk} · {}", a.reason)
-        } else if a.reason != tip {
-            format!("{risk} · {}", a.reason)
-        } else {
-            risk.to_owned()
-        };
         let linked = if self.facts.linked.contains(&id) {
             "检测到其他进程绑定"
         } else {
             "未观察到跨进程绑定，不排除其他依赖"
         };
-        let fields = [
-            ("应用状态", meta),
+        let mut fields = vec![
             ("主要用途", purpose.to_owned()),
             ("停用影响", impact.to_owned()),
-            ("风险判断", risk_text),
             ("精简建议", tip.to_owned()),
-            (
-                "当前场景",
-                format!("{} · {decision}", analysis::SCENES[self.scene]),
-            ),
-            ("设备采样", format!("{} · {linked}", a.activity)),
         ];
-        window.open_dialog(cx, move |dialog, w, cx| {
-            dialog
-                .centered()
-                .width(w.rem_size() * 38.)
-                .title(title.clone())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(id.clone()),
-                )
-                .child(
-                    div()
-                        .id("adb-app-detail")
-                        .max_h(rems(22.))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .children(fields.iter().map(|(label, value)| {
-                            h_flex()
-                                .items_start()
-                                .gap_3()
-                                .py_2()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    div()
-                                        .w_20()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(*label),
-                                )
-                                .child(div().flex_1().min_w_0().child(value.clone()))
-                        })),
-                )
-        });
+        if let Some(detail) = d.filter(|d| d.risk != a.risk) {
+            fields.push((
+                "风险调整",
+                format!("基础风险为{}，{}。", detail.risk.text(), a.reason),
+            ));
+        } else if a.reason != tip {
+            fields.push(("判断依据", a.reason.to_owned()));
+        }
+        fields.extend([
+            ("设备采样", a.activity.to_string()),
+            ("服务依赖", linked.to_owned()),
+        ]);
+        panels::Detail {
+            name: title,
+            package: id,
+            meta,
+            risk: a.risk,
+            scene: analysis::SCENES[self.scene],
+            decision,
+            fields,
+        }
+        .open(window, cx);
     }
 }

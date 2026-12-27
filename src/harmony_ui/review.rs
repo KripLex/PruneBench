@@ -65,13 +65,17 @@ impl Harmony {
                 let Some(target)=view.target.clone()else{return};
                 let owner=cx.weak_entity();
                 let app=app.clone();
-                w.open_alert_dialog(cx,move|dialog,_,_|{
+                let effect=confirmation::Effect::Keep;
+                let preview=confirmation::Single{
+                    device:format!("HarmonyOS · {} · {} · 用户 {}",target.model,target.serial,target.user),
+                    effect,app:view.review_app(&app,effect),source:None,
+                    notice:"仅停止本机的重启跟踪，不更改设备。以后通过 DroidDesk 再次卸载时会重新跟踪。".into(),
+                };
+                w.open_alert_dialog(cx,move|dialog,w,cx|{
                     let owner=owner.clone();
                     let app=app.clone();
                     let t=target.clone();
-                    dialog.confirm().centered().title(format!("保留「{}」？",app.label))
-                        .description(format!("{} · 用户 {}\n{}\n仅停止本机跟踪，不更改设备。以后通过 DroidDesk 再次卸载时会重新跟踪。",t.model,t.user,app.id))
-                        .cancel_text("取消").ok_text("保留应用")
+                    preview.render(dialog,w,cx)
                         .on_ok(move|_,_,cx|{
                             owner.update(cx,|view,cx|view.keep(t.clone(),app.clone(),cx)).ok();
                             true
