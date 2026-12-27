@@ -133,6 +133,8 @@ pub fn rule(brand: &str, id: &str) -> Option<Rule> {
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 pub struct Facts {
+    #[serde(default)]
+    pub model: String,
     pub brand: String,
     pub manufacturer: String,
     pub build: String,
@@ -172,10 +174,12 @@ fn parse_pss(output: &str) -> BTreeMap<String, u64> {
 }
 impl Bridge {
     pub fn facts(&self, d: &Device, s: &Snapshot) -> Facts {
+        let _ = self.1.stage(5);
         let u = s.user.to_string();
         let q = |a: &[&str]| self.shell(d, a).unwrap_or_default();
         let setting = |key: &str| q(&["settings", "--user", &u, "get", "secure", key]);
         let mut f = Facts {
+            model: s.model.clone(),
             brand: s.brand.clone(),
             manufacturer: q(&["getprop", "ro.product.manufacturer"]),
             build: q(&["getprop", "ro.build.display.id"]),
@@ -215,6 +219,7 @@ impl Bridge {
                 }
             }
         }
+        let _ = self.1.stage(6);
         f.pss_kib = parse_pss(&q(&["dumpsys", "meminfo"]));
         f.pss_kib.retain(|k, _| known.contains(k.as_str()));
         let ps = q(&["ps", "-A", "-o", "NAME"]);
@@ -228,6 +233,7 @@ impl Bridge {
             );
         }
         let mut active = None;
+        let _ = self.1.stage(7);
         let services = q(&["dumpsys", "activity", "services"]);
         for l in services.lines() {
             if l.trim_start().starts_with("* ServiceRecord{") {
@@ -330,6 +336,19 @@ pub fn assess(p: &Package, f: &Facts, scene: usize) -> Advice {
     if p.off {
         priority = 0;
     }
+    if let Some(d) = f.detail(p) {
+        if risk == Unknown || risk < d.risk {
+            risk = d.risk;
+            reason = d.tip;
+        }
+        if f.linked.contains(id) && risk < Medium {
+            risk = Medium;
+            reason = "检测到其他进程绑定该服务";
+        }
+        if risk >= Medium || !p.can_change() {
+            priority = 0
+        }
+    }
     let mut activity = if f.services.contains(id) {
         "服务活动"
     } else if f.processes.as_ref().is_some_and(|v| v.contains(id)) {
@@ -351,6 +370,14 @@ pub fn assess(p: &Package, f: &Facts, scene: usize) -> Advice {
     }
 }
 
+impl Facts {
+    pub fn detail(&self, p: &Package) -> Option<&'static crate::matepad::Detail> {
+        if !p.system {
+            return None;
+        }
+        crate::matepad::lookup(&self.brand, &self.model, &p.id)
+    }
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Original {
     serial: String,
@@ -365,11 +392,31 @@ pub struct Original {
     pub historical: bool,
 }
 impl Original {
+    pub(crate) fn identity(&self) -> String {
+        format!(
+            "{} · {} · 用户 {} · API {}",
+            self.model, self.serial, self.user, self.api
+        )
+    }
     pub fn load(dir: &Path, d: &Device, s: &Snapshot, f: &Facts) -> Outcome<Self> {
         let hex = |v: &str| v.bytes().map(|b| format!("{b:02x}")).collect::<String>();
         let key = format!("{}-{}-{}.json", hex(&d.serial), hex(&s.model), s.user);
         let path = dir.join(&key);
-        if !path.exists() {
+        let exists = |p: &Path| {
+            p.try_exists()
+                .map_err(|e| format!("无法核实快照或档案。{e}"))
+        };
+        if !exists(&path)? {
+            // A known device must never silently adopt the current debloated state.
+            let profile = dir.with_file_name("profiles").join(&key);
+            if exists(&profile.with_extension("txt"))?
+                || exists(&profile.with_extension("jsonl"))?
+                || exists(&path.with_extension("created"))?
+            {
+                return Err(
+                    "此设备已有档案但首次快照缺失。请从备份恢复原快照，未重建基准。".into(),
+                );
+            }
             if s.apps.is_empty() || s.model.is_empty() || f.brand.is_empty() {
                 return Err("设备信息不完整，未建立快照。".into());
             }
@@ -415,6 +462,15 @@ impl Original {
         {
             return Err("快照与设备不匹配。".into());
         }
+        // Also detect loss before a profile has ever been written.
+        let marker = path.with_extension("created");
+        if !exists(&marker)? {
+            match fs::File::create_new(&marker) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("无法记录首次快照状态。{e}")),
+            }
+        }
         // Optional migration from verified pre-0.3 records. Never infer a past state from the catalogue.
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
@@ -435,17 +491,35 @@ impl Original {
     }
     pub fn diff(&self, s: &Snapshot) -> Delta {
         let mut delta = Delta::default();
-        for (id, (off, sys, _)) in &self.apps {
-            match s.apps.iter().find(|p| p.id == *id) {
-                None => delta.missing.push(id.clone()),
-                Some(p) if p.off == *off => {}
-                Some(p)
-                    if p.system != *sys || !p.can_change() || !crate::adb::valid_package(id) =>
-                {
-                    delta.blocked.push(id.clone())
-                }
-                Some(_) if *off => delta.disable.push(id.clone()),
-                Some(_) => delta.enable.push(id.clone()),
+        let current: BTreeMap<_, _> = s.apps.iter().map(|p| (p.id.as_str(), p)).collect();
+        for id in current.keys() {
+            if !self.apps.contains_key(*id) {
+                delta.added.push((*id).to_string());
+            }
+        }
+        for (id, (off, sys, version)) in &self.apps {
+            let Some(p) = current.get(id.as_str()) else {
+                delta.missing.push(id.clone());
+                continue;
+            };
+            // Compare metadata independently of enabled state and rollback eligibility.
+            if version.is_empty() || p.version.is_empty() {
+                delta.unavailable.push(id.clone());
+            } else if p.version != *version {
+                delta.versions.push(id.clone());
+            }
+            if p.system != *sys {
+                delta.types.push(id.clone());
+            }
+            if p.off == *off {
+                continue;
+            }
+            if p.system != *sys || !p.can_change() || !crate::adb::valid_package(id) {
+                delta.blocked.push(id.clone());
+            } else if *off {
+                delta.disable.push(id.clone());
+            } else {
+                delta.enable.push(id.clone());
             }
         }
         delta
@@ -453,6 +527,10 @@ impl Original {
 }
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct Delta {
+    pub added: Vec<String>,
+    pub versions: Vec<String>,
+    pub types: Vec<String>,
+    pub unavailable: Vec<String>,
     pub enable: Vec<String>,
     pub disable: Vec<String>,
     pub blocked: Vec<String>,
@@ -516,6 +594,44 @@ mod tests {
         assert_eq!(m["com.demo"], 1020);
     }
     #[test]
+    fn missing_baseline_is_not_recreated_from_a_later_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("snapshots");
+        let profiles = root.path().join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        let dev = Device {
+            serial: "A".into(),
+            model: "M".into(),
+            state: "device".into(),
+        };
+        let mut s = Snapshot {
+            model: "M".into(),
+            brand: "test".into(),
+            apps: vec![pkg("com.example.app")],
+            ..Default::default()
+        };
+        let f = Facts {
+            brand: s.brand.clone(),
+            ..Default::default()
+        };
+        let first = dir.join("41-4d-0.json");
+        for ext in ["txt", "jsonl"] {
+            let evidence = profiles.join(format!("41-4d-0.{ext}"));
+            fs::write(&evidence, "old").unwrap();
+            assert!(Original::load(&dir, &dev, &s, &f).is_err());
+            assert!(!first.exists());
+            fs::remove_file(evidence).unwrap();
+        }
+        Original::load(&dir, &dev, &s, &f).unwrap();
+        let saved = fs::read(&first).unwrap();
+        fs::remove_file(&first).unwrap();
+        s.apps[0].off = true;
+        assert!(Original::load(&dir, &dev, &s, &f).is_err());
+        assert!(!first.exists());
+        fs::write(&first, saved).unwrap();
+        assert!(!Original::load(&dir, &dev, &s, &f).unwrap().apps["com.example.app"].0);
+    }
+    #[test]
     fn immutable_snapshots_are_isolated_and_bidirectional() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = Device {
@@ -547,6 +663,21 @@ mod tests {
         assert_eq!(d.disable, ["com.b"]);
         assert_eq!(d.blocked, ["com.c"]);
         assert_eq!(d.missing, ["com.d"]);
+        assert_eq!(d.added, ["com.new"]);
+        assert!(d.versions.is_empty() && d.types.is_empty());
+        s.apps[0].system = false;
+        s.apps[0].version = "2".into();
+        s.apps[1].version.clear();
+        s.apps[2].off = false;
+        s.apps[2].version = "3".into();
+        s.apps[2].system = false;
+        let d = o.diff(&s);
+        assert_eq!(d.versions, ["com.a", "com.c"]);
+        assert_eq!(d.types, ["com.a", "com.c"]);
+        assert_eq!(d.unavailable, ["com.b"]);
+        assert!(d.enable.is_empty());
+        assert_eq!(d.disable, ["com.b"]);
+        assert_eq!(d.blocked, ["com.a"]);
         s.user = 10;
         assert!(
             Original::load(tmp.path(), &dev, &s, &f)

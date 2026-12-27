@@ -1,9 +1,16 @@
 #![windows_subsystem = "windows"]
 mod adb;
+mod adb_status;
 mod analysis;
+mod app_detail;
+mod command;
+mod harmony_ui;
+mod hdc;
+mod matepad;
 mod smart_ui;
 use analysis::{Facts, Original, Risk, assess};
 mod apk;
+mod archive_ui;
 mod batch;
 mod batch_ui;
 mod catalog;
@@ -79,6 +86,7 @@ impl Filter {
     }
 }
 struct Desk {
+    harmony: Option<Entity<harmony_ui::Harmony>>,
     bridge: Option<Bridge>,
     devices: Vec<Device>,
     selected: Option<Device>,
@@ -92,6 +100,7 @@ struct Desk {
     profile: Option<Profile>,
     checked: BTreeSet<String>,
     batch_running: bool,
+    progress: Option<adb::progress::Progress>,
     stopping: bool,
     search: Entity<InputState>,
     _sub: Subscription,
@@ -104,14 +113,16 @@ struct Desk {
 }
 impl Desk {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("按应用名称或包名搜索"));
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder("搜索名称、包名、用途、风险或建议"));
         let sub = cx.subscribe_in(&search, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.refilter(true, cx);
             }
         });
         let mut view = Self {
-            bridge: adb::find_adb().map(Bridge),
+            harmony: None,
+            bridge: adb::find_adb().map(Bridge::new),
             devices: vec![],
             selected: None,
             data: None,
@@ -124,6 +135,7 @@ impl Desk {
             profile: None,
             checked: BTreeSet::new(),
             batch_running: false,
+            progress: None,
             stopping: false,
             search,
             _sub: sub,
@@ -158,6 +170,7 @@ impl Desk {
                     && (text.is_empty()
                         || p.id.to_lowercase().contains(&text)
                         || p.name.to_lowercase().contains(&text)
+                        || self.matches_detail(p, &text)
                         || (p.batch > 0 && format!("第{}批", p.batch).contains(&text)))
             })
             .map(|(i, _)| i)
@@ -208,6 +221,7 @@ impl Desk {
         cx.notify();
     }
     fn finish(&mut self, msg: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        self.progress = None;
         self.busy = false;
         self.status = msg.into();
         self.error = error;
@@ -220,7 +234,7 @@ impl Desk {
             return;
         }
         if self.bridge.is_none() {
-            self.bridge = adb::find_adb().map(Bridge);
+            self.bridge = adb::find_adb().map(Bridge::new);
         }
         let Some(bridge) = self.bridge.clone() else {
             self.finish(
@@ -231,6 +245,7 @@ impl Desk {
             return;
         };
         let preferred = wanted.or_else(|| self.selected.clone());
+        let bridge = self.watch_adb(bridge, true, cx);
         self.checked.clear();
         let checking = self.filter == Filter::Review;
         self.start(
@@ -259,6 +274,7 @@ impl Desk {
                     bridge.ensure_ready(dev)?;
                     let snap = bridge.scan(dev)?;
                     let facts = bridge.facts(dev, &snap);
+                    bridge.1.stage(8)?;
                     if bridge.shell(dev, &["am", "get-current-user"])? != snap.user.to_string() {
                         return Err("当前用户已切换，请刷新。".to_string());
                     }
@@ -267,8 +283,10 @@ impl Desk {
                     )
                     .join("DroidDesk")
                     .join("snapshots");
+                    let boot = bridge.boot_id(dev);
+                    bridge.1.stage(9)?;
                     let original = Original::load(&dir, dev, &snap, &facts)?;
-                    let profile = Profile::open(dev, &snap, &bridge.boot_id(dev), checking);
+                    let profile = Profile::open(dev, &snap, &boot, checking);
                     Ok::<_, String>((snap, profile, facts, original))
                 })
                 .transpose();
@@ -277,6 +295,19 @@ impl Desk {
         cx.spawn(async move |weak, cx| {
             let outcome = job.await;
             weak.update(cx, move |this, cx| {
+                if this.cancelled() {
+                    this.finish(
+                        if this.data.is_some() {
+                            "扫描已停止，保留上次完整结果。"
+                        } else {
+                            "扫描已停止，请刷新后再操作。"
+                        },
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+                let locked = this.progress.as_ref().is_some_and(|p| p.state().locked);
                 this.data = None;
                 this.profile = None;
                 this.original = None;
@@ -306,10 +337,23 @@ impl Desk {
                                                 cx,
                                             );
                                         } else {
-                                            this.finish(format!("已同步 {n} 个应用"), false, cx);
+                                            let note = if locked {
+                                                " · 扫描时设备已锁屏，操作前将再次检测"
+                                            } else {
+                                                ""
+                                            };
+                                            this.finish(
+                                                format!("已同步 {n} 个应用{note}"),
+                                                false,
+                                                cx,
+                                            );
                                         }
                                     }
-                                    Err(e) => this.finish(format!("重启检查不可用。{e}"), true, cx),
+                                    Err(e) => this.finish(
+                                        format!("设备档案不可用，已切换为只读。{e}"),
+                                        true,
+                                        cx,
+                                    ),
                                 }
                             }
                             Ok(None) => {
@@ -335,6 +379,9 @@ impl Desk {
         .detach();
     }
     fn drop_apk(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data.is_some() && self.profile.is_none() {
+            return self.finish("设备档案不可用，无法安装，请刷新。", true, cx);
+        }
         if self.busy || window.has_active_dialog(cx) {
             return;
         }
@@ -366,7 +413,7 @@ impl Desk {
         .detach();
     }
     fn choose_file(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || (install && self.profile.is_none()) {
             return;
         }
         let prompt = if install {
@@ -415,7 +462,7 @@ impl Desk {
                             .is_some_and(|n| n.eq_ignore_ascii_case("adb.exe"))
                             && path.is_file()
                         {
-                            this.bridge = Some(Bridge(path));
+                            this.bridge = Some(Bridge::new(path));
                             this.selected = None;
                             this.refresh(None, cx);
                         } else {
@@ -429,7 +476,7 @@ impl Desk {
         .detach();
     }
     fn confirm(&self, op: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.profile.is_none() {
             return;
         }
         let (Some(dev), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
@@ -520,6 +567,9 @@ impl Desk {
         if self.busy || self.selected.as_ref() != Some(&d) {
             return;
         }
+        let Some(mut profile) = self.profile.clone() else {
+            return self.finish("设备档案不可用，未执行操作。", true, cx);
+        };
         let Some(bridge) = self.bridge.clone() else {
             return;
         };
@@ -532,31 +582,64 @@ impl Desk {
         } else {
             self.start(format!("正在{line}，请留意设备提示…"), cx);
         }
-        let mut profile = self.profile.clone();
+        let bridge = self.watch_adb(bridge, false, cx);
+        let previous = self.apps().iter().find(|p| p.id == op.id()).cloned();
         let job = cx.background_spawn(async move {
-            let result = bridge.execute(&d, user, &model, &op);
+            let mut log = match profile.reserve() {
+                Ok(log) => log,
+                Err(e) => return Some(((None, format!("未执行操作，请刷新。{e}"), true), None)),
+            };
+            let result = bridge.execute_checked(&d, user, &model, &op, None, || profile.check());
+            if bridge.1.state().cancelled {
+                return None;
+            }
             let outcome = match result {
                 Ok(snapshot) => {
-                    let saved = profile.as_mut().map(|p| p.record(&op)).transpose();
+                    let app = snapshot
+                        .apps
+                        .iter()
+                        .find(|p| p.id == op.id())
+                        .or(previous.as_ref());
+                    let saved = profile.record(&mut log, &op, None, app);
                     match saved {
                         Ok(_) => (Some(snapshot), format!("已{line}"), false),
                         Err(e) => (Some(snapshot), format!("已{line}。{e}"), true),
                     }
                 }
-                Err(e) => (
-                    bridge
+                Err(e) => {
+                    let snapshot = bridge
                         .scan(&d)
                         .ok()
-                        .filter(|s| s.model == model && s.user == user),
-                    format!("{e}  ·  {line}"),
-                    true,
-                ),
+                        .filter(|s| s.model == model && s.user == user);
+                    use batch::archive::{Record, Status};
+                    let app = snapshot
+                        .as_ref()
+                        .and_then(|s| s.apps.iter().find(|p| p.id == op.id()));
+                    let status = if matches!((&op,app),(Operation::Disable(_),Some(p)) if !p.off)
+                        || matches!((&op,app),(Operation::Enable(_),Some(p)) if p.off)
+                        || matches!((&op, app), (Operation::Uninstall(_), Some(_)))
+                    {
+                        Status::Failed
+                    } else {
+                        Status::Unverified
+                    };
+                    let warning = Profile::append_locked(
+                        &mut log,
+                        &[Record::new(&op, None, status, &e, app)],
+                    )
+                    .err()
+                    .unwrap_or_default();
+                    (snapshot, format!("{e}  ·  {line} {warning}"), true)
+                }
             };
-            (outcome, profile)
+            Some((outcome, Some(profile)))
         });
         cx.spawn(async move |weak, cx| {
-            let ((snapshot, msg, err), profile) = job.await;
+            let result = job.await;
             weak.update(cx, move |view, cx| {
+                let Some(((snapshot, msg, err), profile)) = result else {
+                    return view.finish("已取消等待，未提交设备操作。", false, cx);
+                };
                 view.profile = profile;
                 view.checked.clear();
                 view.data = snapshot;
@@ -636,13 +719,27 @@ impl Desk {
                     ),
             )
             .child(
+                div().px_3().child(
+                    Button::new("harmony")
+                        .outline()
+                        .w_full()
+                        .label("HarmonyOS · HDC")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let owner = cx.weak_entity();
+                            this.harmony =
+                                Some(cx.new(|cx| harmony_ui::Harmony::new(owner, window, cx)));
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
                 div()
                     .px_5()
-                    .pt_2()
-                    .pb_2()
+                    .py_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("设备"),
+                    .child("Android · ADB"),
             );
         let mut devs = div()
             .id("devices")
@@ -875,7 +972,18 @@ impl Desk {
         let id_copy = id.clone();
         let off = p.off;
         let mut buttons = h_flex().w(rems(11.5)).flex_shrink_0().justify_end().gap_1();
-        if p.can_change()
+        let app = p.clone();
+        buttons = buttons.child(
+            Button::new(SharedString::from(format!("adb-detail-{id}")))
+                .small()
+                .outline()
+                .label("详情…")
+                .accessibility_label(format!("{}应用详情", p.title()))
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, w, cx| this.app_detail(&app, w, cx))),
+        );
+        if self.profile.is_some()
+            && p.can_change()
             && (p.off || !self.facts.protected.contains(&id))
             && (!smart || p.off || self.suggest(p))
         {
@@ -976,13 +1084,13 @@ impl Desk {
                             )
                             .child(div().text_xs().text_color(muted).truncate().child(meta))
                             .when(smart, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(muted)
-                                        .child(format!("{}  ·  {}", hint.activity, hint.reason)),
-                                )
+                                el.child(div().text_xs().truncate().text_color(muted).child(
+                                    format!(
+                                        "{}  ·  {}",
+                                        hint.activity,
+                                        self.facts.detail(p).map_or(hint.reason, |d| d.purpose)
+                                    ),
+                                ))
                             }),
                     )
                     .child(
@@ -1042,9 +1150,17 @@ impl Desk {
 }
 impl Render for Desk {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(harmony) = &self.harmony {
+            return harmony.clone().into_any_element();
+        }
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let info = cx.theme().info;
+        let progress = self
+            .progress
+            .as_ref()
+            .map(|p| p.state())
+            .filter(|s| s.stage != 0 || s.waiting);
         let title = h_flex()
             .px_5()
             .h(rems(4.5))
@@ -1057,6 +1173,13 @@ impl Render for Desk {
                     .child(self.filter.label()),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("adb-history")
+                    .outline()
+                    .label("操作历史…")
+                    .disabled(self.busy || self.profile.is_none())
+                    .on_click(cx.listener(|this, _, w, cx| this.open_archive(false, w, cx))),
+            )
             .child(
                 Button::new("baseline")
                     .outline()
@@ -1085,7 +1208,7 @@ impl Render for Desk {
                     .icon(IconName::Plus)
                     .label("安装 APK")
                     .tooltip("选择文件，或将单个 APK 拖入窗口")
-                    .disabled(self.busy || self.data.is_none())
+                    .disabled(self.busy || self.data.is_none() || self.profile.is_none())
                     .on_click(cx.listener(|this, _, w, cx| this.choose_file(true, w, cx))),
             );
         let search = h_flex()
@@ -1191,6 +1314,14 @@ impl Render for Desk {
                 .small(),
             )
             .child(div().flex_1().truncate().child(self.status.clone()))
+            .child(
+                Button::new("adb-results")
+                    .outline()
+                    .small()
+                    .label("批量结果…")
+                    .disabled(self.busy || self.profile.is_none())
+                    .on_click(cx.listener(|this, _, w, cx| this.open_archive(true, w, cx))),
+            )
             .when(self.data.is_some(), |s| {
                 s.child(div().text_color(info).child("ADB 已连接"))
             });
@@ -1208,6 +1339,7 @@ impl Render for Desk {
                     .min_w_0()
                     .h_full()
                     .child(title)
+                    .when_some(progress, |v, s| v.child(self.progress_bar(s, cx)))
                     .when(self.filter == Filter::Smart, |v| {
                         v.child(self.smart_bar(cx))
                     })
@@ -1218,11 +1350,14 @@ impl Render for Desk {
                         v.child(self.review_summary(cx))
                     })
                     .child(search)
-                    .child(self.batch_bar(cx))
+                    .when(!progress.is_some_and(|s| s.waiting), |v| {
+                        v.child(self.batch_bar(cx))
+                    })
                     .child(columns)
                     .child(body)
                     .child(footer),
             )
+            .into_any_element()
     }
 }
 fn main() {
@@ -1244,7 +1379,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(950.), px(655.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("DroidDesk · 安卓应用管理  0.3.0".into()),
+                        title: Some("DroidDesk · Android 与 HarmonyOS 应用管理".into()),
                         ..Default::default()
                     }),
                     ..Default::default()

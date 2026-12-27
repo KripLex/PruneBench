@@ -23,7 +23,32 @@ fn main() {
             fs::write(&installed, "ok").unwrap();
             println!("Success");
         }
-        ["shell", "am", "get-current-user"] => println!("10"),
+        ["shell", "dumpsys", "trust"] => {
+            let locked = root.join("locked").exists();
+            println!(
+                "User (id=10, flags=0) (current): deviceLocked={},",
+                u8::from(locked)
+            );
+            if locked {
+                fs::write(root.join("observed-lock"), "").unwrap();
+            }
+        }
+        ["shell", "am", "get-started-user-state", "10"] => println!(
+            "{}",
+            if root.join("first-lock").exists() {
+                "RUNNING_LOCKED"
+            } else {
+                "RUNNING_UNLOCKED"
+            }
+        ),
+        ["shell", "am", "get-current-user"] => println!(
+            "{}",
+            if root.join("switched").exists() {
+                11
+            } else {
+                10
+            }
+        ),
         ["shell", "getprop", "ro.product.brand"] => println!("HUAWEI"),
         ["shell", "getprop", "ro.product.manufacturer"] => println!("HUAWEI"),
         ["shell", "getprop", "ro.build.display.id"] => println!("DEMO_OS"),
@@ -85,7 +110,16 @@ fn main() {
                         || (*flag == "-d" && marker(pkg).exists())
                         || (*flag == "-3" && pkg == "com.huawei.hisuite")
                     {
-                        println!("package:{pkg}");
+                        if *flag == "--show-versioncode" {
+                            let version = if root.join(format!("updated-{pkg}")).exists() {
+                                2
+                            } else {
+                                1
+                            };
+                            println!("package:{pkg} versionCode:{version}");
+                        } else {
+                            println!("package:{pkg}");
+                        }
                     }
                 }
                 return;
@@ -125,6 +159,10 @@ fn main() {
         {
             if root.join(format!("refuse-{pkg}")).exists() {
                 println!("Failure [policy]");
+                return;
+            }
+            if root.join(format!("lost-{pkg}")).exists() {
+                println!("Error: transport interrupted");
                 return;
             }
             match *op {

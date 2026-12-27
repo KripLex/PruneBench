@@ -1322,6 +1322,7 @@ name = "droid-desk"
 version = "0.3.0"
 dependencies = [
  "gpui-kit",
+ "jiff 0.2.46",
  "serde",
  "serde_json",
  "tempfile",

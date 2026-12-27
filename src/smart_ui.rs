@@ -1,11 +1,13 @@
 use super::*;
+mod diff;
 use analysis::{Delta, SCENES};
 impl Desk {
     pub(super) fn suggest(&self, p: &Package) -> bool {
         p.can_change() && !p.off && assess(p, &self.facts, self.scene).priority > 0
     }
     pub(super) fn markable(&self, p: &Package) -> bool {
-        p.can_change()
+        self.profile.is_some()
+            && p.can_change()
             && adb::valid_package(&p.id)
             && (p.off || !self.facts.protected.contains(&p.id))
             && (self.filter != Filter::Smart || self.suggest(p))
@@ -95,13 +97,23 @@ impl Desk {
         let user = s.user;
         let model = s.model.clone();
         self.start("正在重新读取设备并比对快照…", cx);
+        let b = self.watch_adb(b, true, cx);
         let job = cx.background_spawn(async move {
             b.ensure_ready(&d)?;
+            // Wait before collecting defaults and preparing a rollback plan.
+            // No state change is issued by this preview.
+            b.1.stage(2)?;
+            b.access(&d, user, &model, true)?;
             let s = b.scan(&d)?;
             if s.model != model || s.user != user || s.brand != original.facts.brand {
                 return Err("设备或用户改变，请刷新后重试。".to_string());
             }
             let f = b.facts(&d, &s);
+            b.1.stage(8)?;
+            if b.shell(&d, &["am", "get-current-user"])? != user.to_string() {
+                return Err("比对时用户已切换，请刷新后重试。".into());
+            }
+            b.1.stage(9)?;
             let mut delta = original.diff(&s);
             delta.disable.retain(|id| {
                 if f.protected.contains(id) {
@@ -116,6 +128,7 @@ impl Desk {
         cx.spawn_in(w, async move |weak, cx| {
             let result = job.await;
             weak.update_in(cx, |this, w, cx| match result {
+                _ if this.cancelled() => this.finish("快照比对已停止，未执行还原。", false, cx),
                 Err(e) => this.finish(e, true, cx),
                 Ok((s, f, delta)) => {
                     this.data = Some(s);
@@ -142,30 +155,33 @@ impl Desk {
             return;
         };
         let count = d.disable.len() + d.enable.len();
-        let mut rows = Vec::new();
-        for (label, items) in [
-            ("启用", &d.enable),
-            ("停用", &d.disable),
-            ("保护跳过", &d.blocked),
-            ("缺失", &d.missing),
-        ] {
-            for id in items {
-                rows.push(format!("{label}   {}   {id}", catalog::describe(id).0));
-            }
-        }
+        let ids = d
+            .enable
+            .iter()
+            .chain(&d.disable)
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(plan) = batch::Approval::capture(dev, s, &ids) else {
+            return;
+        };
+        let viewer = cx.new(|_| diff::Viewer::new(o, s, &d));
         let head = format!(
-            "{}  ·  {}  ·  用户 {}  ·  快照 {} 项",
+            "{} · 用户 {} · 首次快照 {} 项 → 当前 {} 项",
             s.model,
-            dev.serial,
             s.user,
-            o.apps.len()
+            o.apps.len(),
+            s.apps.len()
+        );
+        let identity = format!(
+            "{} · {}",
+            dev.serial,
+            batch::archive::local_time(o.time as i64)
         );
         let summary = format!(
-            "启用 {}    停用 {}    保护跳过 {}    缺失 {}",
+            "拟启用 {}　拟停用 {}　保护跳过 {}",
             d.enable.len(),
             d.disable.len(),
-            d.blocked.len(),
-            d.missing.len()
+            d.blocked.len()
         );
         let weak = cx.weak_entity();
         let note = if o.historical {
@@ -176,40 +192,21 @@ impl Desk {
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let action = weak.clone();
             let approved = d.clone();
+            let frozen = plan.clone();
             dialog
                 .centered()
-                .width(px(590.))
-                .title(if count == 0 {
-                    "没有可执行的还原项".to_string()
-                } else {
-                    format!("还原 {count} 个应用的启停状态？")
-                })
-                .description(
-                    v_flex()
-                        .gap_2()
-                        .w_full()
-                        .child(head.clone())
-                        .child(summary.clone())
-                        .child(note)
-                        .child("不会卸载新增应用、重装缺失应用或回退版本与数据。")
-                        .child(
-                            div()
-                                .id("restore-preview")
-                                .max_h(rems(13.))
-                                .overflow_y_scroll()
-                                .children(rows.iter().map(|line| {
-                                    div()
-                                        .text_xs()
-                                        .py_1()
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                        .child(line.clone())
-                                })),
-                        ),
-                )
+                .width(px(704.))
+                .title("快照差异")
+                .description(v_flex().gap_2().w_full()
+                    .child(div().text_color(cx.theme().foreground).child(head.clone()))
+                    .child(div().text_xs().child(identity.clone()))
+                    .child(div().text_xs().child(format!("{note} 箭头从基准指向当前。")))
+                    .child(viewer.clone())
+                    .child(div().text_color(cx.theme().foreground).child(summary.clone()))
+                    .child(div().text_xs().child("筛选只影响显示。一键还原处理全部可还原的启停项，不安装、卸载或回退版本和数据。")))
                 .show_cancel(count > 0)
                 .cancel_text("取消")
-                .ok_text(if count == 0 { "关闭" } else { "一键还原" })
+                .ok_text(if count==0{"关闭".to_owned()}else{format!("一键还原 {count} 项")})
                 .on_ok(move |_, _, cx| {
                     if count > 0 {
                         action
@@ -223,7 +220,7 @@ impl Desk {
                                     Mode::Restore,
                                     ids,
                                     approved.disable.iter().cloned().collect(),
-                                    true,
+                                    true, frozen.clone(),
                                     cx,
                                 )
                             })

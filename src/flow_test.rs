@@ -57,12 +57,55 @@ fn isolated_install_disable_enable_uninstall_flow() {
             .success()
     );
     // A unique mock binary is always passed explicitly. Never discover a real device.
-    let bridge = Bridge(mock);
+    let bridge = Bridge::new(mock);
     let dev = bridge.devices().unwrap().remove(0);
     let apk = dir.path().join("demo app.apk");
     test_archive(&apk);
     let id = crate::apk::inspect(&apk).unwrap();
+    // Block a real operation on the fixture until its lock state changes.
+    let lock = dir.path().join("locked");
+    let switched = dir.path().join("switched");
+    let wait = |kind: &str| {
+        fs::write(&lock, "").unwrap();
+        let b = Bridge::new(bridge.0.clone());
+        let progress = b.1.clone();
+        let device = dev.clone();
+        let action = Action::Install(apk.clone(), id.clone());
+        let task = std::thread::spawn(move || b.execute(&device, 10, "Test Pad", &action));
+        for _ in 0..200 {
+            if progress.state().waiting || task.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(progress.state().waiting);
+        assert!(!dir.path().join("installed").exists());
+        match kind {
+            "cancel" => progress.stop(),
+            "switch" => fs::write(&switched, "").unwrap(),
+            _ => {}
+        }
+        fs::remove_file(&lock).unwrap();
+        let result = task.join().unwrap();
+        if switched.exists() {
+            fs::remove_file(&switched).unwrap()
+        }
+        result
+    };
+    assert!(wait("cancel").is_err());
+    assert!(wait("switch").is_err());
+    assert!(!dir.path().join("installed").exists());
     let run = |action| bridge.execute(&dev, 10, "Test Pad", &action);
+    let denied = bridge.execute_checked(
+        &dev,
+        10,
+        "Test Pad",
+        &Action::Install(apk.clone(), id.clone()),
+        None,
+        || Err("档案失效".into()),
+    );
+    assert_eq!(denied.unwrap_err(), "档案失效");
+    assert!(!dir.path().join("installed").exists());
     assert!(run(Action::Uninstall("android".into())).is_err());
     assert!(run(Action::Disable("android".into())).is_err());
     assert!(
@@ -76,7 +119,7 @@ fn isolated_install_disable_enable_uninstall_flow() {
             .is_err()
     );
     assert!(run(Action::Install(apk.clone(), "com.other".into())).is_err());
-    assert!(run(Action::Install(apk, id.clone())).is_ok());
+    assert!(wait("resume").is_ok());
     let calendar = "com.huawei.calendar".to_owned();
     assert!(run(Action::Disable(calendar.clone())).is_ok());
     assert!(run(Action::Enable(calendar.clone())).is_ok());

@@ -1,16 +1,9 @@
+pub(crate) use crate::command::Outcome;
+#[cfg(test)]
+use crate::command::handle_output;
+use crate::command::{run, run_with_deadline};
 use crate::{apk, catalog};
-use std::os::windows::process::CommandExt;
-use std::{
-    collections::BTreeMap,
-    env,
-    io::Read,
-    path::PathBuf,
-    process::{Command, Stdio},
-    thread,
-    time::Duration,
-};
-use wait_timeout::ChildExt;
-pub(crate) type Outcome<T> = Result<T, String>;
+use std::{collections::BTreeMap, env, path::PathBuf, process::Command};
 const BAIDU: &str = "com.baidu.input_huawei";
 const IME: &str = "com.baidu.input_huawei/.ImeService";
 // An interactive vendor installer may present several separate confirmation screens.
@@ -32,7 +25,7 @@ impl Device {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Package {
     pub(crate) id: String,
     pub(crate) name: &'static str,
@@ -187,58 +180,6 @@ fn memory(s: &str) -> Option<(u64, u64)> {
     let free = value("MemAvailable:")?;
     (total > 0 && free <= total).then_some((free, total))
 }
-fn handle_output(ok: bool, out: &str, err: &str) -> Outcome<String> {
-    let text = out.trim();
-    if !ok
-        || text.lines().any(|s| {
-            s.starts_with("Failure")
-                || s.starts_with("Error:")
-                || s.starts_with("Exception occurred")
-        })
-    {
-        let msg = format!("{} {}", err.trim(), text);
-        return Err(if msg.trim().is_empty() {
-            "ADB 命令失败，请刷新后检查设备。".into()
-        } else {
-            msg.trim().chars().take(600).collect()
-        });
-    }
-    Ok(text.to_string())
-}
-fn pipe(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<Outcome<String>> {
-    thread::spawn(move || {
-        let mut b = Vec::new();
-        stream.read_to_end(&mut b).map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&b).into_owned())
-    })
-}
-fn run(cmd: Command, secs: u64) -> Outcome<String> {
-    run_with_deadline(cmd, secs)?
-        .ok_or_else(|| "命令超时，操作结果未确认。请检查设备提示并刷新。".into())
-}
-fn run_with_deadline(mut cmd: Command, secs: u64) -> Outcome<Option<String>> {
-    let mut child = cmd
-        .creation_flags(0x08000000)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("ADB 启动失败，{e}"))?;
-    let out = pipe(child.stdout.take().ok_or("无法读取 ADB 输出")?);
-    let err = pipe(child.stderr.take().ok_or("无法读取 ADB 错误")?);
-    let Some(status) = child
-        .wait_timeout(Duration::from_secs(secs))
-        .map_err(|e| e.to_string())?
-    else {
-        drop(child.kill());
-        drop(child.wait());
-        return Ok(None);
-    };
-    let out = out.join().map_err(|_| "输出线程退出")??;
-    let err = err.join().map_err(|_| "错误线程退出")??;
-    handle_output(status.success(), &out, &err).map(Some)
-}
-
 fn check_late_install(was_present: bool, current: Option<&Package>) -> Outcome<()> {
     match (was_present,current){
         (false,Some(_))=>Ok(()),
@@ -247,9 +188,13 @@ fn check_late_install(was_present: bool, current: Option<&Package>) -> Outcome<(
     }
 }
 
+pub(crate) mod progress;
 #[derive(Clone)]
-pub(crate) struct Bridge(pub(crate) PathBuf);
+pub(crate) struct Bridge(pub(crate) PathBuf, pub(crate) progress::Progress);
 impl Bridge {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(path, Default::default())
+    }
     pub(crate) fn devices(&self) -> Outcome<Vec<Device>> {
         let mut c = Command::new(&self.0);
         c.args(["devices", "-l"]);
@@ -261,6 +206,7 @@ impl Bridge {
         c
     }
     pub(crate) fn shell(&self, d: &Device, args: &[&str]) -> Outcome<String> {
+        self.1.check()?;
         let mut c = self.command(d);
         c.arg("shell").args(args);
         run(c, 25)
@@ -283,19 +229,26 @@ impl Bridge {
         Ok(())
     }
     pub(crate) fn scan(&self, d: &Device) -> Outcome<Snapshot> {
+        self.1.stage(2)?;
         let user = self.user(d)?;
         let u = user.to_string();
         let q = |args: &[&str]| self.shell(d, args);
         let model = q(&["getprop", "ro.product.model"])?;
+        if self.1.state().stage != 0 {
+            self.access(d, user, &model, false)?;
+        }
         let mut brand = q(&["getprop", "ro.product.brand"])?.to_ascii_lowercase();
         if brand.is_empty() {
             brand = q(&["getprop", "ro.product.manufacturer"])?.to_ascii_lowercase();
         }
         let api = q(&["getprop", "ro.build.version.sdk"])?;
         let mem = q(&["cat", "/proc/meminfo"]).ok().and_then(|s| memory(&s));
+        self.1.stage(3)?;
         let listed = q(&["pm", "list", "packages", "--show-versioncode", "--user", &u])
             .and_then(|s| package_lines(&s))
             .or_else(|_| package_lines(&q(&["pm", "list", "packages", "--user", &u])?))?;
+        self.1.count(listed.len());
+        self.1.stage(4)?;
         let third = package_lines(&q(&["pm", "list", "packages", "-3", "--user", &u])?)?;
         let off = package_lines(&q(&["pm", "list", "packages", "-d", "--user", &u])?)?;
         if listed.is_empty() {
@@ -306,10 +259,15 @@ impl Bridge {
             let (fallback, group) = catalog::describe(&id);
             let batch = if brand == "huawei" { group } else { 0 };
             let rule = crate::analysis::rule(&brand, &id);
-            let name = rule
-                .as_ref()
-                .map(|r| r.0)
-                .unwrap_or(if group == 0 { fallback } else { "" });
+            let fallback_name =
+                rule.as_ref()
+                    .map(|r| r.0)
+                    .unwrap_or(if group == 0 { fallback } else { "" });
+            let name = if third.contains_key(&id) {
+                fallback_name
+            } else {
+                crate::matepad::lookup(&brand, &model, &id).map_or(fallback_name, |d| d.name)
+            };
             let allowed =
                 !crate::analysis::critical(&id) && (third.contains_key(&id) || rule.is_some());
             apps.push(Package {
@@ -333,12 +291,24 @@ impl Bridge {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn execute(
         &self,
         d: &Device,
         user: u32,
         model: &str,
         action: &Action,
+    ) -> Outcome<Snapshot> {
+        self.execute_checked(d, user, model, action, None, || Ok(()))
+    }
+    pub(crate) fn execute_checked(
+        &self,
+        d: &Device,
+        user: u32,
+        model: &str,
+        action: &Action,
+        approved: Option<&Package>,
+        check_archive: impl FnOnce() -> Outcome<()>,
     ) -> Outcome<Snapshot> {
         if !self.devices()?.contains(d) || d.state != "device" {
             return Err("设备已改变或未授权，请刷新。".into());
@@ -347,79 +317,97 @@ impl Bridge {
         if !valid_package(id) {
             return Err("包名不符合要求，操作已取消。".into());
         }
-        let before = self.scan(d)?;
-        if before.user != user || before.model != model {
-            return Err("型号或当前用户已变化，请刷新。".into());
-        }
-        let app = before.apps.iter().find(|p| p.id == id);
         let u = user.to_string();
         let q = |args: &[&str]| self.shell(d, args);
-        if !matches!(action, Action::Install(..)) {
-            let app = app.ok_or("应用已不存在，请刷新。")?;
-            if !app.can_change() || (app.system && matches!(action, Action::Uninstall(_))) {
-                return Err("受保护的系统应用，已取消。".into());
+        let was_installed = loop {
+            let before = self.scan(d)?;
+            if before.user != user || before.model != model {
+                return Err("型号或当前用户已变化，请刷新。".into());
             }
-            if !matches!(action, Action::Enable(_)) {
-                let keyboard = q(&[
-                    "settings",
-                    "--user",
-                    &u,
-                    "get",
-                    "secure",
-                    "default_input_method",
-                ])?;
-                let home = q(&[
-                    "cmd",
-                    "package",
-                    "resolve-activity",
-                    "--brief",
-                    "--user",
-                    &u,
-                    "-a",
-                    "android.intent.action.MAIN",
-                    "-c",
-                    "android.intent.category.HOME",
-                ])?;
-                let tts = q(&[
-                    "settings",
-                    "--user",
-                    &u,
-                    "get",
-                    "secure",
-                    "tts_default_synth",
-                ])?;
-                let access = q(&[
-                    "settings",
-                    "--user",
-                    &u,
-                    "get",
-                    "secure",
-                    "enabled_accessibility_services",
-                ])?;
-                let voice = q(&[
-                    "settings",
-                    "--user",
-                    &u,
-                    "get",
-                    "secure",
-                    "voice_interaction_service",
-                ])?;
-                if [tts, access, voice]
-                    .iter()
-                    .any(|v| v.split(':').any(|s| s.split('/').next() == Some(id)))
-                {
-                    return Err("受保护的朗读、辅助功能或语音服务。".into());
+            let app = before.apps.iter().find(|p| p.id == id);
+            if let Some(expected) = approved {
+                if expected.version.parse::<u64>().is_err() {
+                    return Err("无法核实确认时的版本代码，批次已停止。".into());
                 }
-                if id == BAIDU && !keyboard.contains('/') {
-                    return Err("无法核实备用输入法，已跳过百度输入法。".into());
-                }
-                if keyboard.split('/').next() == Some(id)
-                    || home.lines().any(|s| s.split('/').next() == Some(id))
-                {
-                    return Err("请先在设备上切换默认输入法或桌面。".into());
+                if app != Some(expected) {
+                    return Err(format!(
+                        "应用版本、类型或状态与确认时不同（原版本 {}），未执行，请刷新。",
+                        expected.version
+                    ));
                 }
             }
-        }
+            if !matches!(action, Action::Install(..)) {
+                let app = app.ok_or("应用已不存在，请刷新。")?;
+                if !app.can_change() || (app.system && matches!(action, Action::Uninstall(_))) {
+                    return Err("受保护的系统应用，已取消。".into());
+                }
+                if !matches!(action, Action::Enable(_)) {
+                    let keyboard = q(&[
+                        "settings",
+                        "--user",
+                        &u,
+                        "get",
+                        "secure",
+                        "default_input_method",
+                    ])?;
+                    let home = q(&[
+                        "cmd",
+                        "package",
+                        "resolve-activity",
+                        "--brief",
+                        "--user",
+                        &u,
+                        "-a",
+                        "android.intent.action.MAIN",
+                        "-c",
+                        "android.intent.category.HOME",
+                    ])?;
+                    let tts = q(&[
+                        "settings",
+                        "--user",
+                        &u,
+                        "get",
+                        "secure",
+                        "tts_default_synth",
+                    ])?;
+                    let access = q(&[
+                        "settings",
+                        "--user",
+                        &u,
+                        "get",
+                        "secure",
+                        "enabled_accessibility_services",
+                    ])?;
+                    let voice = q(&[
+                        "settings",
+                        "--user",
+                        &u,
+                        "get",
+                        "secure",
+                        "voice_interaction_service",
+                    ])?;
+                    if [tts, access, voice]
+                        .iter()
+                        .any(|v| v.split(':').any(|s| s.split('/').next() == Some(id)))
+                    {
+                        return Err("受保护的朗读、辅助功能或语音服务。".into());
+                    }
+                    if id == BAIDU && !keyboard.contains('/') {
+                        return Err("无法核实备用输入法，已跳过百度输入法。".into());
+                    }
+                    if keyboard.split('/').next() == Some(id)
+                        || home.lines().any(|s| s.split('/').next() == Some(id))
+                    {
+                        return Err("请先在设备上切换默认输入法或桌面。".into());
+                    }
+                }
+            }
+            if !self.access(d, user, model, true)? {
+                break app.is_some();
+            }
+            // Re-scan defaults and protections if the user had to unlock.
+        };
+        check_archive()?;
         let result = match action {
             Action::Install(path, _) => {
                 if apk::inspect(path)? != id {
@@ -438,7 +426,7 @@ impl Bridge {
                             return Err("安装等待超时，设备或当前用户已变化，请刷新核实。".into());
                         }
                         check_late_install(
-                            app.is_some(),
+                            was_installed,
                             current.apps.iter().find(|p| p.id == id),
                         )?;
                         return Ok(current);
@@ -478,6 +466,13 @@ impl Bridge {
         let after = self
             .scan(d)
             .map_err(|e| format!("已发送命令，复核失败。{e}"))?;
+        if let Some(expected) = approved
+            && !after.apps.iter().any(|p| {
+                p.id == expected.id && p.system == expected.system && p.version == expected.version
+            })
+        {
+            return Err("提交后应用版本或类型变化，结果未核实。".into());
+        }
         if after.user != user
             || after.model != model
             || !action.verify(after.apps.iter().find(|p| p.id == id))

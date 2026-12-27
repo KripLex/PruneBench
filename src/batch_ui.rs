@@ -148,6 +148,9 @@ impl Desk {
                         .disabled(self.stopping)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.stopping = true;
+                            if let Some(p) = &this.progress {
+                                p.stop();
+                            }
                             cx.notify();
                         })),
                 );
@@ -248,10 +251,14 @@ impl Desk {
         } else {
             note.into()
         };
+        let Some(plan) = batch::Approval::capture(device, s, &ids) else {
+            return;
+        };
         let ime = ids.iter().any(|p| p == "com.baidu.input_huawei") && mode != Mode::Keep;
         let weak = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, _, cx| {
             let (weak, approved) = (weak.clone(), ids.clone());
+            let frozen = plan.clone();
             dialog
                 .confirm()
                 .centered()
@@ -277,7 +284,8 @@ impl Desk {
                                 .overflow_y_scroll()
                                 .border_t_1()
                                 .border_color(cx.theme().border)
-                                .children(ids.iter().map(|id| {
+                                .children(plan.apps.iter().map(|p| {
+                                    let id = &p.id;
                                     let (name, _) = catalog::describe(id);
                                     v_flex()
                                         .py_1()
@@ -291,20 +299,35 @@ impl Desk {
                                                     .child(name),
                                             )
                                         })
-                                        .child(div().text_xs().child(id.clone()))
+                                        .child(div().text_xs().child(format!(
+                                            "{id} · 版本代码 {}",
+                                            if p.version.is_empty() {
+                                                "未知"
+                                            } else {
+                                                &p.version
+                                            }
+                                        )))
                                 })),
                         ),
                 )
                 .ok_text(label)
                 .cancel_text("取消")
                 .on_ok(move |_, _, cx| {
-                    weak.update(cx, |this, cx| this.begin_batch(mode, approved.clone(), cx))
-                        .ok();
+                    weak.update(cx, |this, cx| {
+                        this.begin_batch(mode, approved.clone(), frozen.clone(), cx)
+                    })
+                    .ok();
                     true
                 })
         });
     }
-    fn begin_batch(&mut self, mode: Mode, ids: Vec<String>, cx: &mut Context<Self>) {
+    fn begin_batch(
+        &mut self,
+        mode: Mode,
+        ids: Vec<String>,
+        plan: batch::Approval,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy || ids.is_empty() || self.planned(mode) != ids {
             return;
         }
@@ -335,7 +358,7 @@ impl Desk {
             .detach();
             return;
         }
-        self.dispatch_batch(mode, ids, BTreeSet::new(), false, cx);
+        self.dispatch_batch(mode, ids, BTreeSet::new(), false, plan, cx);
     }
     pub(super) fn dispatch_batch(
         &mut self,
@@ -343,6 +366,7 @@ impl Desk {
         ids: Vec<String>,
         disable: BTreeSet<String>,
         rollback: bool,
+        plan: batch::Approval,
         cx: &mut Context<Self>,
     ) {
         let (Some(device), Some(s), Some(bridge), Some(profile)) = (
@@ -353,7 +377,28 @@ impl Desk {
         ) else {
             return;
         };
+        if batch::Approval::capture(&device, s, &ids).as_ref() != Some(&plan) {
+            return self.finish("设备或应用已变化，请重新确认批次。", true, cx);
+        }
+        if let Some(p) = plan.apps.iter().find(|p| p.version.parse::<u64>().is_err()) {
+            return self.finish(
+                format!(
+                    "无法核实 {} 的版本代码，未开始批次，请刷新或单独核对。",
+                    p.id
+                ),
+                true,
+                cx,
+            );
+        }
+        let name = if rollback {
+            "还原快照"
+        } else if mode == Mode::Restore {
+            "批量恢复"
+        } else {
+            "批量停用"
+        };
         let mut run = batch::Run {
+            group: batch::archive::Group::new(name),
             bridge,
             device,
             user: s.user,
@@ -364,6 +409,7 @@ impl Desk {
         let total = ids.len();
         let target = format!("{} · 用户 {}", run.device.serial, run.user);
         self.start("正在核对设备…", cx);
+        run.bridge = self.watch_adb(run.bridge, false, cx);
         self.batch_running = true;
         self.stopping = false;
         cx.spawn(async move |weak, cx| {
@@ -371,7 +417,8 @@ impl Desk {
             let mut failures = 0;
             let mut lines = Vec::new();
             let mut halted = false;
-            for (i, id) in ids.into_iter().enumerate() {
+            for (i, approved) in plan.apps.into_iter().enumerate() {
+                let id = approved.id.clone();
                 if rollback {
                     run.mode = if disable.contains(&id) {
                         Mode::Disable
@@ -399,11 +446,14 @@ impl Desk {
                 }
                 let (current, step) = cx
                     .background_spawn(async move {
-                        let result = run.step(&id);
+                        let result = run.step(&approved);
                         (run, result)
                     })
                     .await;
                 run = current;
+                if run.bridge.1.state().cancelled {
+                    break;
+                }
                 halted = step.halt;
                 if step.verified {
                     done += 1;
@@ -426,6 +476,38 @@ impl Desk {
                 }
             }
             let remaining = total - done - failures;
+            if remaining > 0 {
+                let reason = if halted {
+                    "前序操作中断"
+                } else {
+                    "用户停止批次"
+                };
+                let skipped = ids
+                    .into_iter()
+                    .skip(done + failures)
+                    .map(|id| {
+                        let op = if disable.contains(&id) || (!rollback && mode == Mode::Disable) {
+                            Operation::Disable(id)
+                        } else {
+                            Operation::Enable(id)
+                        };
+                        lines.push(format!("{} 未执行 · {reason}", op.id()));
+                        batch::archive::Record::new(
+                            &op,
+                            Some(&run.group),
+                            batch::archive::Status::Skipped,
+                            reason,
+                            None,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if let Err(e) = cx
+                    .background_spawn(async move { run.profile.append(&skipped) })
+                    .await
+                {
+                    lines.push(e)
+                }
+            }
             let summary = format!(
                 "批量{}    已完成 {done}    未通过 {failures}    未执行 {remaining}",
                 if rollback {
