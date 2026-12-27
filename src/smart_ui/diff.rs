@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 const PLAN: usize = 7;
 const ADB_TABS: &[(usize, &str)] = &[
-    (0, "全部"),
     (PLAN, "待还原"),
+    (0, "全部差异"),
     (1, "新增"),
     (2, "缺失"),
     (3, "版本变化"),
@@ -15,8 +15,8 @@ const ADB_TABS: &[(usize, &str)] = &[
     (6, "版本未知"),
 ];
 const HDC_TABS: &[(usize, &str)] = &[
-    (0, "全部"),
     (PLAN, "待还原"),
+    (0, "全部差异"),
     (2, "缺失跳过"),
     (3, "新增"),
     (4, "版本变化"),
@@ -188,6 +188,7 @@ impl Viewer {
             ("拟启用", &d.enable),
             ("拟停用", &d.disable),
             ("保护跳过", &d.blocked),
+            ("版本未知跳过", &d.unverified),
         ] {
             for id in ids {
                 push(
@@ -220,7 +221,11 @@ impl Viewer {
             rows,
             planned,
             tabs: ADB_TABS,
-            tab: 0,
+            tab: if d.enable.is_empty() && d.disable.is_empty() {
+                0
+            } else {
+                PLAN
+            },
         }
     }
 
@@ -283,7 +288,7 @@ impl Viewer {
             rows,
             planned: (0..d.restore.len()).collect(),
             tabs: HDC_TABS,
-            tab: 0,
+            tab: if d.restore.is_empty() { 0 } else { PLAN },
         }
     }
 }
@@ -305,6 +310,9 @@ impl Render for Viewer {
             };
             if (tab == PLAN || label == "版本未知") && n == 0 {
                 continue;
+            }
+            if tab == 0 && self.planned_count() > 0 {
+                tabs = tabs.child(div().mx_1().h_5().w_px().bg(cx.theme().border));
             }
             tabs = tabs.child(
                 workspace::tab(
@@ -328,8 +336,16 @@ impl Render for Viewer {
             .child(div().w(rems(7.)).child("首次快照"))
             .child(div().w(rems(7.)).child("当前设备"))
             .child(div().w_24().child("还原时处理"));
+        // Reserve the same overall height on both tabs so the action never moves.
+        let browsing = !planned && !self.planned.is_empty();
+        let lines = self.rows.iter().map(|row| row.changes.len()).sum::<usize>();
+        let height = panels::list_height(w, 23., (lines as f32 * 4.5).clamp(8., 20.));
         let list = div()
-            .h(panels::list_height(w, 23., 20.))
+            .h(if browsing {
+                height - w.rem_size() * 2.
+            } else {
+                height
+            })
             .when(visible.is_empty(), |v| {
                 v.child(panels::empty(format!("没有「{active_label}」项"), cx))
             })
@@ -361,6 +377,29 @@ impl Render for Viewer {
             .text_sm()
             .text_color(cx.theme().foreground)
             .child(tabs)
+            .when(browsing, |v| {
+                v.child(
+                    h_flex()
+                        .h_6()
+                        .gap_2()
+                        .justify_between()
+                        .text_sm()
+                        .child(format!(
+                            "当前仅浏览差异。还原将执行清单中的全部 {} 项。",
+                            self.planned_count()
+                        ))
+                        .child(
+                            Button::new("back-to-plan")
+                                .small()
+                                .outline()
+                                .label("返回待还原清单")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.tab = PLAN;
+                                    cx.notify()
+                                })),
+                        ),
+                )
+            })
             .child(v_flex().child(header).child(list))
     }
 }
@@ -407,6 +446,8 @@ mod tests {
         snap.apps[1].version = "11".into();
         snap.apps[2].allowed = false;
         let mut view = Viewer::new(&original, &snap, &original.diff(&snap));
+        assert_eq!(view.tab, super::PLAN);
+        view.tab = 0;
         assert_eq!(view.visible_rows().len(), 3);
         view.tab = super::PLAN;
         let ids = view
@@ -434,6 +475,8 @@ mod tests {
             changes: vec![],
         };
         let mut view = Viewer::harmony(&preview);
+        assert_eq!(view.tab, super::PLAN);
+        view.tab = 0;
         assert_eq!(view.visible_rows().len(), 2);
         view.tab = super::PLAN;
         assert_eq!(view.visible_rows().len(), 1);

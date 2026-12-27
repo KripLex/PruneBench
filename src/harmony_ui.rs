@@ -57,6 +57,7 @@ pub(super) struct Harmony {
     devices: Vec<String>,
     target: Option<Target>,
     store: Option<Store>,
+    recent: String,
     review: Review,
     apps: Vec<Bundle>,
     recoverable: Option<Vec<Bundle>>,
@@ -65,10 +66,12 @@ pub(super) struct Harmony {
     removed_versions: std::collections::BTreeMap<(String, u32, String), u64>,
     scope: Scope,
     scene: usize,
-    only_suggested: bool,
+    options: list_ui::Options,
     facts: crate::hdc::smart::Facts,
     search: Entity<InputState>,
     _sub: Subscription,
+    scope_indices: Vec<usize>,
+    only_selected: bool,
     indices: Vec<usize>,
     scroll: UniformListScrollHandle,
     scanning: bool,
@@ -86,7 +89,7 @@ impl Harmony {
         cx: &mut Context<Self>,
     ) -> Self {
         let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用或包名   Ctrl+F"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、包名或建议   Ctrl+F"));
         let sub = cx.subscribe_in(&search, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.filter(true, cx)
@@ -101,6 +104,7 @@ impl Harmony {
             devices: vec![],
             target: None,
             store: None,
+            recent: String::new(),
             review: Review::default(),
             apps: vec![],
             recoverable: None,
@@ -109,10 +113,12 @@ impl Harmony {
             removed_versions: Default::default(),
             scope: Scope::Smart,
             scene: 0,
-            only_suggested: false,
+            options: Default::default(),
             facts: Default::default(),
             search,
             _sub: sub,
+            scope_indices: vec![],
+            only_selected: false,
             indices: vec![],
             scroll: UniformListScrollHandle::new(),
             scanning: false,
@@ -133,34 +139,53 @@ impl Harmony {
             &self.apps
         }
     }
+    fn set_options(&mut self, options: list_ui::Options, cx: &mut Context<Self>) {
+        self.options = options;
+        self.filter(true, cx);
+    }
     fn filter(&mut self, reset: bool, cx: &mut Context<Self>) {
         let q = self.search.read(cx).value().trim().to_lowercase();
-        self.indices = self
+        self.scope_indices = self
             .displayed()
             .iter()
             .enumerate()
             .filter(|(_, b)| {
-                self.scope.matches(b)
-                    && (self.scope != Scope::Review || self.review.contains(b))
-                    && (self.scope != Scope::Smart || !self.only_suggested || self.suggest(b))
-                    && (q.is_empty()
-                        || b.label.to_lowercase().contains(&q)
-                        || b.id.to_lowercase().contains(&q)
-                        || (self.scope == Scope::Smart && self.matches_advice(b, &q)))
+                self.scope.matches(b) && (self.scope != Scope::Review || self.review.contains(b))
             })
             .map(|(i, _)| i)
             .collect();
         if self.scope == Scope::Smart {
-            self.indices.sort_by_key(|&ix| {
+            self.scope_indices.sort_by_key(|&ix| {
                 let app = &self.apps[ix];
                 let a = self.facts.assess(app, self.scene);
                 (std::cmp::Reverse(a.priority), a.risk)
             });
         }
-        if !self.checked.is_empty() {
-            let eligible = self.eligible_ids();
-            self.checked.retain(|id| eligible.contains(id));
+        if self.options.by_package {
+            let source = if self.scope == Scope::Recoverable {
+                self.recoverable.as_deref().unwrap_or_default()
+            } else {
+                &self.apps
+            };
+            self.scope_indices
+                .sort_by(|&a, &b| source[a].id.cmp(&source[b].id));
         }
+        self.only_selected &= !self.checked.is_empty();
+        self.indices = self
+            .scope_indices
+            .iter()
+            .copied()
+            .filter(|&ix| {
+                let b = &self.displayed()[ix];
+                (!self.only_selected || self.checked.contains(&b.id))
+                    && (self.options.choice == Choice::All
+                        || self.options.choice.matches(self.category(b)))
+                    && (q.is_empty()
+                        || b.label.to_lowercase().contains(&q)
+                        || b.id.to_lowercase().contains(&q)
+                        || (b.marked_removable() && self.matches_advice(b, &q)))
+            })
+            .collect();
         if reset && !self.indices.is_empty() {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top)
         }
@@ -234,7 +259,7 @@ impl Harmony {
         let prior = self.store.take();
         self.batch = None;
         self.facts = Default::default();
-        self.only_suggested = false;
+        self.options.choice = Choice::All;
         self.checked.clear();
         self.error = false;
         self.target = None;
@@ -326,7 +351,7 @@ impl Harmony {
                         this.apps.clone()
                     })
                     .map_err(|e| e.to_string())?;
-                let (facts, store, review, bridge, target, apps) = cx
+                let (facts, store, review, bridge, target, apps, recent) = cx
                     .background_spawn(async move {
                         let facts = if offset == total {
                             bridge.sample(&target, &apps, missing == 0)
@@ -343,13 +368,18 @@ impl Harmony {
                             Store::open(&bridge, &target, &apps, facts.complete)?
                         };
                         let review = store.review(&bridge, &target, checking, facts.complete);
-                        Ok((facts, store, review, bridge, target, apps))
+                        let recent = snapshot_ui::load(
+                            &store.folder().join("preview.json"),
+                            store.created(),
+                        );
+                        Ok((facts, store, review, bridge, target, apps, recent))
                     })
                     .await?;
                 let compare = weak
                     .update(cx, |this, cx| {
                         let compare = preview && facts.complete && !this.stopping;
                         this.store = Some(store.clone());
+                        this.recent = recent;
                         this.review = review;
                         if this.stopping && checking {
                             this.review = Review {
@@ -370,12 +400,20 @@ impl Harmony {
                     })
                     .map_err(|e| e.to_string())?;
                 if compare {
-                    let delta = Self::with_unlock(&weak, cx, &bridge, &target, move |h, t| {
-                        store.preview(h, t, &apps)
-                    })
-                    .await?;
+                    let (delta, recent) =
+                        Self::with_unlock(&weak, cx, &bridge, &target, move |h, t| {
+                            let d = store.preview(h, t, &apps)?;
+                            let recent = snapshot_ui::save(
+                                &store.folder().join("preview.json"),
+                                store.created().to_owned(),
+                                snapshot_ui::Counts::harmony(&d),
+                                d.restore.len(),
+                            );
+                            Ok((d, recent))
+                        })
+                        .await?;
                     let n = delta.restore.len();
-                    comparison = Some(delta);
+                    comparison = Some((delta, recent));
                     return Ok(format!("快照比对完成，可还原 {n} 项。"));
                 }
                 if preview {
@@ -395,10 +433,16 @@ impl Harmony {
             .await;
             weak.update_in(cx, |this, window, cx| {
                 if result.is_err() && this.store.is_none() {
+                    // Discard the provisional rows together with their device identity.
                     this.target = None;
+                    this.apps.clear();
+                    this.facts = Default::default();
+                    this.checked.clear();
+                    this.filter(true, cx);
                 }
                 this.finish(result, cx);
-                if let Some(delta) = comparison {
+                if let Some((delta, recent)) = comparison {
+                    this.recent = recent;
                     this.confirm_snapshot(delta, window, cx)
                 } else if checking && this.store.is_some() && this.scope == Scope::Review {
                     this.finish_review(cx)
@@ -548,7 +592,7 @@ impl Harmony {
             self.review.tracked.remove(&bundle.id);
             // A newly installed module can change the reverse dependencies of any app.
             self.facts.complete = false;
-            self.only_suggested = false;
+            self.options.choice = Choice::All;
             if let Some(previous) = self.removed_versions.remove(&version_key(&bundle.id))
                 && matches!(op, Action::Restore(_))
                 && let Some(flags) = &bundle.flags
@@ -619,14 +663,16 @@ impl Harmony {
     }
 
     fn navigate(&mut self, scope: Scope, w: &mut Window, cx: &mut Context<Self>) {
-        if self.navigation_disabled(scope) {
+        if self.navigation_disabled(scope)
+            || (self.scope == scope && !matches!(scope, Scope::Review | Scope::Recoverable))
+        {
             return;
         }
         if !self.scope.library() || !scope.library() {
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
         }
         self.checked.clear();
-        self.only_suggested = false;
+        self.options.choice = Choice::All;
         if scope == Scope::Recoverable && self.recoverable.is_none() {
             self.read_recovery(cx);
             return;
@@ -659,10 +705,10 @@ impl Harmony {
         for serial in &self.devices {
             let id = serial.clone();
             let target = self.target.as_ref().filter(|t| t.serial == id);
-            let link = if id.contains(':') { "无线" } else { "USB" };
+            let chosen = target.is_some();
             let detail = target.map_or_else(
-                || format!("HDC · {link}"),
-                |t| format!("HDC · {link} · 用户 {}", t.user),
+                || "HDC · 已连接".to_string(),
+                |t| format!("HDC · 用户 {}", t.user),
             );
             devices = devices.child(
                 workspace::device(
@@ -674,12 +720,63 @@ impl Harmony {
                     cx,
                 )
                 .disabled(self.busy || self.scanning)
-                .on_click(
-                    cx.listener(move |this, _, w, cx| this.refresh(Some(id.clone()), false, w, cx)),
-                ),
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if chosen && let Some(t) = &this.target {
+                        let pre = this
+                            .apps
+                            .iter()
+                            .filter(|a| Scope::Preinstalled.matches(a))
+                            .count();
+                        let marked = this.apps.iter().filter(|a| a.marked_removable()).count();
+                        let allowed = this.apps.iter().filter(|a| a.allowed()).count();
+                        let pending = this.apps.iter().filter(|a| a.flags.is_none()).count();
+                        list_ui::device_info(
+                            w,
+                            cx,
+                            t.model.clone(),
+                            t.serial.clone(),
+                            vec![
+                                (
+                                    "连接方式",
+                                    format!("HDC · {} · 已连接", list_ui::link(&t.serial)),
+                                ),
+                                ("系统", format!("HarmonyOS · 用户 {}", t.user)),
+                                (
+                                    "应用清单",
+                                    format!(
+                                        "共 {} 项 · 预装 {pre} · 属性未知 {pending}",
+                                        this.apps.len()
+                                    ),
+                                ),
+                                (
+                                    "卸载权限",
+                                    format!(
+                                        "系统标记 {marked} · 权限通过 {allowed} · 受限或未核实 {}",
+                                        marked - allowed
+                                    ),
+                                ),
+                                (
+                                    "首次快照",
+                                    this.store
+                                        .as_ref()
+                                        .map_or_else(|| "暂不可用".to_string(), |s| s.summary()),
+                                ),
+                            ],
+                        );
+                    } else {
+                        this.refresh(Some(id.clone()), false, w, cx)
+                    }
+                })),
             );
         }
         let locked = self.busy || self.scanning || self.target.is_none();
+        let reason = if self.scanning {
+            "扫描完成后可用"
+        } else if self.busy {
+            "当前操作结束后可用"
+        } else {
+            "连接设备并完成扫描后可用"
+        };
         let item = |id, icon, scope: Scope, count| {
             let library = scope == Scope::All;
             destination(
@@ -688,9 +785,9 @@ impl Harmony {
                 if library { "应用库" } else { scope.label() },
                 count,
                 self.scope == scope || (library && self.scope.library()),
+                self.navigation_disabled(scope).then_some(reason),
                 cx,
             )
-            .disabled(self.navigation_disabled(scope))
             .on_click(cx.listener(move |this, _, w, cx| this.navigate(scope, w, cx)))
         };
         let nav = workspace::navigation(cx)
@@ -725,7 +822,9 @@ impl Harmony {
                             .map_or_else(|| "读取".into(), |r| r.len().to_string()),
                     ),
                 )
-                .tooltip("自动打开手机设置读取清单，请保持手机解锁"),
+                .when(!self.navigation_disabled(Scope::Recoverable), |b| {
+                    b.tooltip("自动打开手机设置读取清单，请保持手机解锁")
+                }),
             )
             .child(section("检查与还原", cx))
             .child(
@@ -738,7 +837,9 @@ impl Harmony {
                         .filter(|_| self.review.issue.is_none())
                         .map(|_| self.returned().to_string()),
                 )
-                .tooltip("立即核对卸载状态，不会重启设备或自动卸载"),
+                .when(!self.navigation_disabled(Scope::Review), |b| {
+                    b.tooltip("立即核对卸载状态，不会重启设备或自动卸载")
+                }),
             )
             .child(item("snapshot", Glyph::Database, Scope::Snapshot, None))
             .child(workspace::archives(
@@ -748,21 +849,21 @@ impl Harmony {
                     "操作历史…",
                     None,
                     false,
+                    (locked || self.store.is_none()).then_some(reason),
                     cx,
                 )
-                .disabled(locked || self.store.is_none())
-                .on_click(cx.listener(|this, _, w, cx| this.show_history(w, cx))),
+                .on_click(cx.listener(|this, _, w, cx| this.show_archive(false, w, cx))),
                 destination(
                     "hdc-results",
                     Glyph::ListChecks,
                     "批量结果…",
                     None,
                     false,
+                    (locked || self.store.is_none()).then_some(reason),
                     cx,
                 )
-                .disabled(self.batch.is_none() || self.running())
-                .tooltip("查看本次扫描后的最近一次批量结果，过往操作请查看操作历史")
-                .on_click(cx.listener(|this, _, w, cx| this.show_results(w, cx))),
+                .when(!locked, |b| b.tooltip("查看当前设备和用户已保存的批次"))
+                .on_click(cx.listener(|this, _, w, cx| this.show_archive(true, w, cx))),
                 cx,
             ));
         workspace::sidebar(true, switch, cx)
@@ -828,10 +929,20 @@ impl Harmony {
             .iter()
             .filter(|b| Scope::Preinstalled.matches(b))
             .count();
+        let metrics = store
+            .observed_changes(&self.apps)
+            .as_ref()
+            .map(snapshot_ui::Counts::harmony);
+        let note = if metrics.is_some() {
+            "缺失数量包含不可恢复的应用，预览时再核对恢复权限。"
+        } else {
+            "属性未核验完毕，请完整扫描后再查看差异。"
+        };
         workspace::snapshot(format!("{} · {} · 用户 {}",t.model,t.serial,t.user),
             format!("{} 个应用 · 已识别 {pre} 个预装应用",self.apps.len()),store.summary(),
+            snapshot_ui::section(metrics,note.into(),&self.recent,cx),
             "仅恢复首次快照中已启用、当前缺失且系统提供恢复按钮的普通预装应用。比对可能打开手机设置，请保持手机解锁。",
-            Button::new("hdc-snapshot").primary().icon(IconName::Undo).label("还原快照…")
+            Button::new("hdc-snapshot").primary().icon(IconName::Undo).label("预览快照差异…")
                 .disabled(self.busy || self.scanning || !self.checked.is_empty())
                 .on_click(cx.listener(|this, _, w, cx| {
                     this.refresh(this.target.as_ref().map(|t| t.serial.clone()), true, w, cx)
@@ -872,50 +983,49 @@ impl Harmony {
                 },
             ),
         };
-        let row = h_flex()
-            .w_full()
-            .px_5()
+        let row =
+            list_ui::row(self.checked.contains(&b.id), self.options.height(false), cx)
+                .gap_2()
+                .when(self.scope.has_batch(), |row| {
+                    row.child(self.row_check(b, cx))
+                })
+                .child(list_ui::identity(&b.label, &b.id, None, cx))
+                .child(list_ui::package_copy(&b.id))
+                .child(v_flex().w_24().flex_shrink_0().child(kind).when(
+                    b.marked_removable(),
+                    |el| {
+                        let risk = self.facts.assess(b, self.scene).risk;
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(workspace::risk_color(risk, cx))
+                                .child(risk.text()),
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .w_24()
+                        .flex_shrink_0()
+                        .when(b.marked_removable() && !b.allowed(), |el| {
+                            el.text_color(muted)
+                        })
+                        .child(if self.scope == Scope::Review {
+                            if b.allowed() {
+                                "可重新卸载"
+                            } else {
+                                "仅可保留"
+                            }
+                        } else {
+                            state
+                        }),
+                );
+        let mut controls = h_flex()
+            .w(rems(8.))
+            .flex_shrink_0()
             .gap_2()
-            .h(rems(3.75))
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .when(self.checked.contains(&b.id), |r| {
-                r.bg(cx.theme().info.opacity(0.075))
-            })
-            .hover(|v| v.bg(cx.theme().muted))
-            .when(self.scope.has_batch(), |row| {
-                row.child(self.row_check(b, cx))
-            })
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(b.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .truncate()
-                            .child(b.id.clone()),
-                    ),
-            )
-            .child(div().w_24().child(kind))
-            .child(div().w_24().child(if self.scope == Scope::Review {
-                if b.allowed() {
-                    "可重新卸载"
-                } else {
-                    "仅可保留"
-                }
-            } else {
-                state
-            }));
-        let mut controls = h_flex().w_24().justify_end();
+            .justify_end()
+            .child(self.detail_button(b, cx));
         if self.scope == Scope::Review {
             controls = controls.child(self.keep_button(b, cx));
         } else if self.scope == Scope::Recoverable {
@@ -982,7 +1092,9 @@ impl Render for Harmony {
             Button::new("hdc-refresh")
                 .outline()
                 .icon(IconName::RefreshCw)
-                .label(if self.scope == Scope::Recoverable {
+                .label(if self.error && self.target.is_none() {
+                    "重新扫描"
+                } else if self.scope == Scope::Recoverable {
                     "重读清单"
                 } else {
                     "刷新"
@@ -1018,15 +1130,11 @@ impl Render for Harmony {
             .when(self.scope.has_batch(), |header| {
                 header.child(self.check_all(cx))
             })
-            .child(div().flex_1().child(if self.scope == Scope::Smart {
-                "应用 / 用途 / 精简建议"
-            } else {
-                "应用 / 包名"
-            }))
+            .child(self.options.heading(self.busy, cx, Self::set_options))
             .child(div().w_24().child(if self.scope == Scope::Smart {
                 "卸载风险"
             } else {
-                "类型"
+                "类型 / 风险"
             }))
             .child(div().w_24().child(if self.scope == Scope::Smart {
                 "进程 / PSS"
@@ -1035,7 +1143,11 @@ impl Render for Harmony {
             }))
             .child(
                 div()
-                    .w_24()
+                    .w(if self.scope == Scope::Smart {
+                        rems(6.)
+                    } else {
+                        rems(8.)
+                    })
                     .text_right()
                     .child(if self.scope == Scope::Smart {
                         "分析"
@@ -1043,7 +1155,10 @@ impl Render for Harmony {
                         "操作"
                     }),
             );
-        let body = if snapshot {
+        let failed_scan = self.error && self.target.is_none() && !self.scanning;
+        let body = if failed_scan {
+            workspace::empty("扫描未完成，已清除未核验的清单", &self.status, cx).into_any_element()
+        } else if snapshot {
             self.snapshot_page(cx)
         } else if self.indices.is_empty() {
             let message = if self.waiting_for_unlock {
@@ -1111,6 +1226,15 @@ impl Render for Harmony {
             (!snapshot && self.target.is_some() && !self.busy).then_some(&self.search),
             cx,
         )
+        .when(!self.busy && !self.checked.is_empty(), |el| {
+            el.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                if ev.keystroke.key == "escape" && !w.has_active_dialog(cx) {
+                    cx.stop_propagation();
+                    this.checked.clear();
+                    this.filter(false, cx);
+                }
+            }))
+        })
         .child(self.sidebar(cx))
         .child(
             v_flex()
@@ -1122,9 +1246,10 @@ impl Render for Harmony {
                     v.child(self.scan_progress(cx))
                 })
                 .when(self.waiting_for_unlock, |v| v.child(self.unlock_notice(cx)))
-                .when(self.scope == Scope::Smart && self.target.is_some(), |v| {
-                    v.child(self.smart_bar(cx))
-                })
+                .when(
+                    matches!(self.scope, Scope::Smart | Scope::Optional) && self.target.is_some(),
+                    |v| v.child(self.smart_bar(cx)),
+                )
                 .when(
                     self.scope == Scope::Review && !self.scanning && self.target.is_some(),
                     |v| v.child(self.review_bar(cx)),
@@ -1138,9 +1263,10 @@ impl Render for Harmony {
                     !self.waiting_for_unlock && (!self.checked.is_empty() || self.running()),
                     |v| v.child(self.batch_bar(cx)),
                 )
-                .when(!self.scanning && (snapshot || self.target.is_some()), |v| {
-                    v.child(footer)
-                }),
+                .when(
+                    !failed_scan && !self.scanning && (snapshot || self.target.is_some()),
+                    |v| v.child(footer),
+                ),
         )
     }
 }

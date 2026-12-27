@@ -1,6 +1,6 @@
 use super::*;
 pub(crate) mod diff;
-use analysis::{Delta, SCENES};
+use analysis::Delta;
 impl Desk {
     pub(super) fn suggest(&self, p: &Package) -> bool {
         p.can_change() && !p.off && assess(p, &self.facts, self.scene).priority > 0
@@ -12,60 +12,58 @@ impl Desk {
             && (p.off || !self.facts.protected.contains(&p.id))
             && (self.filter != Filter::Smart || self.suggest(p))
     }
-    pub(super) fn smart_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let n = self.apps().iter().filter(|p| self.suggest(p)).count();
-        let mut tabs = h_flex().gap_1();
-        for (i, scene) in SCENES.iter().enumerate() {
-            let selected = i == self.scene;
-            tabs = tabs.child(
-                workspace::tab(("scene", i), *scene, selected, cx)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.scene = i;
-                        this.checked.clear();
-                        this.refilter(true, cx);
-                    })),
-            );
-        }
-        let note = if self.profile.is_some() {
-            let running = self
-                .facts
-                .processes
-                .as_ref()
-                .map(|s| format!("{} 个进程关联包", s.len()))
-                .unwrap_or("进程采样不可用".into());
-            format!("{running} · 仅可勾选低风险项和当前场景的按需项，确认后停用。")
+    pub(super) fn category(&self, p: &Package) -> Choice {
+        if p.off {
+            Choice::Disabled
+        } else if self.suggest(p) {
+            Choice::Suggested
         } else {
-            "当前为只读模式，请核对设备档案后刷新。".into()
+            Choice::Keep
+        }
+    }
+
+    pub(super) fn smart_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let total = self.apps().len();
+        let off = self.apps().iter().filter(|p| p.off).count();
+        let n = self.apps().iter().filter(|p| self.suggest(p)).count();
+        let filters = [
+            (Choice::All, "全部", total),
+            (Choice::Suggested, "建议停用", n),
+            (Choice::Keep, "建议保留", total - off - n),
+            (Choice::Disabled, "已停用", off),
+        ];
+        let hint = if self.profile.is_none() {
+            "设备档案不可用，当前只读".into()
+        } else if let Some(running) = &self.facts.processes {
+            format!("{} 项关联进程 · 仅建议项可选", running.len())
+        } else {
+            "进程未知 · 仅建议项可选".into()
         };
         v_flex()
             .px_5()
             .pb_3()
             .gap_2()
             .flex_shrink_0()
+            .child(list_ui::scenes(self.scene, self.busy, cx, |this, i, cx| {
+                this.scene = i;
+                this.checked.clear();
+                this.refilter(true, cx);
+            }))
             .child(
-                tabs.child(div().flex_1()).child(
-                    Button::new("recommended")
-                        .small()
-                        .outline()
-                        .disabled(self.busy || self.data.is_none())
-                        .label(if self.only_suggested {
-                            "显示全部".into()
-                        } else {
-                            format!("只看建议  {n}")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.only_suggested = !this.only_suggested;
-                            this.checked.clear();
-                            this.refilter(true, cx);
-                        })),
-                ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(note),
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(
+                        self.options
+                            .filters(&filters, self.busy, cx, Self::set_options),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint),
+                    ),
             )
     }
     pub(super) fn preview_original(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -78,6 +76,9 @@ impl Desk {
             self.bridge.clone(),
             self.original.clone(),
         ) else {
+            return;
+        };
+        let Some(profile) = self.profile.clone() else {
             return;
         };
         let user = s.user;
@@ -109,14 +110,22 @@ impl Desk {
                     true
                 }
             });
-            Ok((s, f, delta))
+            profile.check()?;
+            let recent = snapshot_ui::save(
+                &profile.history_path().with_extension("preview.json"),
+                original.time.to_string(),
+                snapshot_ui::Counts::android(&delta),
+                delta.enable.len() + delta.disable.len(),
+            );
+            Ok((s, f, delta, recent))
         });
         cx.spawn_in(w, async move |weak, cx| {
             let result = job.await;
             weak.update_in(cx, |this, w, cx| match result {
                 _ if this.cancelled() => this.finish("快照比对已停止，未执行还原。", false, cx),
                 Err(e) => this.finish(e, true, cx),
-                Ok((s, f, delta)) => {
+                Ok((s, f, delta, recent)) => {
+                    this.recent = recent;
                     this.data = Some(s);
                     this.facts = f;
                     this.checked.clear();
@@ -158,12 +167,15 @@ impl Desk {
             o.apps.len(),
             s.apps.len()
         );
-        let summary = format!(
+        let mut summary = format!(
             "拟启用 {}　拟停用 {}　保护跳过 {}",
             d.enable.len(),
             d.disable.len(),
             d.blocked.len()
         );
+        if !d.unverified.is_empty() {
+            summary.push_str(&format!("　版本未核实跳过 {}", d.unverified.len()));
+        }
         let weak = cx.weak_entity();
         let note = if o.historical {
             "使用已核实的旧版精简前记录及首次快照。"
@@ -171,6 +183,9 @@ impl Desk {
             "以首次连接时的启停状态为准，包含手动改动。"
         };
         let mut note = format!("{note} 仅还原启停状态，不安装、卸载或回退版本，不恢复应用数据。");
+        if !d.unverified.is_empty() {
+            note.push_str("请刷新后重新核对版本未知的应用。");
+        }
         if d.enable.iter().any(|id| id == "com.baidu.input_huawei") {
             note.push_str("百度键盘将重新加入可选输入法。");
         } else if d.disable.iter().any(|id| id == "com.baidu.input_huawei") {

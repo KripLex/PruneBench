@@ -41,7 +41,13 @@ pub(super) fn copy(id: &'static str, label: &'static str, text: String) -> Butto
         .icon(IconName::Copy)
         .label(label)
         .tooltip(text.clone())
-        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+        .on_click(move |_, w, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            w.push_notification(
+                gpui_kit::component::notification::Notification::success(format!("已{label}")),
+                cx,
+            );
+        })
 }
 
 pub(super) fn heading(cx: &App) -> Div {
@@ -108,8 +114,16 @@ pub(super) struct Detail {
 }
 
 impl Detail {
-    pub fn open(self, window: &mut Window, cx: &mut App) {
+    pub fn open(
+        self,
+        window: &mut Window,
+        cx: &mut App,
+        selection: Option<bool>,
+        toggle: impl Fn(&mut App) + 'static,
+    ) {
+        let toggle = std::rc::Rc::new(toggle);
         window.open_dialog(cx, move |dialog, w, cx| {
+            let toggle = toggle.clone();
             let muted = cx.theme().muted_foreground;
             let risk = if self.risk == Risk::Unknown {
                 "待核实"
@@ -197,11 +211,39 @@ impl Detail {
                 .title(title)
                 .child(
                     div()
-                        .max_h(list_height(w, 9., 30.))
+                        .max_h(list_height(w, 13., 29.))
                         .pr_2()
                         .child(fields)
                         .overflow_y_scrollbar()
                         .id("detail-fields"),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("close-detail")
+                                .outline()
+                                .label("关闭")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .when_some(selection, |bar, checked| {
+                            bar.child(
+                                Button::new("toggle-detail")
+                                    .primary()
+                                    .label(if checked {
+                                        "移出选择"
+                                    } else {
+                                        "加入选择"
+                                    })
+                                    .tooltip("只更改本页勾选，不修改设备")
+                                    .on_click(move |_, w, cx| {
+                                        toggle(cx);
+                                        w.close_dialog(cx);
+                                    }),
+                            )
+                        }),
                 )
         });
     }

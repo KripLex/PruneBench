@@ -230,19 +230,27 @@ impl Profile {
     }
 }
 
-pub(crate) fn plan(
-    apps: &[Package],
-    visible: &[usize],
+/// 'scope' is ordered before applying the search term. A filtered-out selection
+/// still belongs to the plan, but a package on another page never does.
+pub(crate) fn preflight<'a>(
+    apps: &'a [Package],
+    scope: &[usize],
     checked: &BTreeSet<String>,
     mode: Mode,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<&'a Package>) {
     let mut seen = BTreeSet::new();
-    visible
-        .iter()
-        .filter_map(|&i| apps.get(i))
-        .filter(|p| checked.contains(&p.id) && mode.applicable(p) && seen.insert(p.id.as_str()))
-        .map(|p| p.id.clone())
-        .collect()
+    let mut ready = Vec::new();
+    let mut unknown = Vec::new();
+    for p in scope.iter().filter_map(|&i| apps.get(i)) {
+        if checked.contains(&p.id) && mode.applicable(p) && seen.insert(p.id.as_str()) {
+            if mode == Mode::Keep || p.version_known() {
+                ready.push(p.id.clone());
+            } else {
+                unknown.push(p);
+            }
+        }
+    }
+    (ready, unknown)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -513,14 +521,33 @@ mod tests {
                 .copied()
                 .filter(|&i| s.apps[i].batch == batch)
                 .collect::<Vec<_>>();
-            assert_eq!(plan(&s.apps, &scope, &checked, Mode::Restore).len(), count);
+            assert_eq!(
+                preflight(&s.apps, &scope, &checked, Mode::Restore).0.len(),
+                count
+            );
         }
         s.apps[1].off = false;
-        assert_eq!(plan(&s.apps, &visible, &checked, Mode::Restore).len(), 24);
         assert_eq!(
-            plan(&s.apps, &[1, 1, 99], &checked, Mode::Disable),
+            preflight(&s.apps, &visible, &checked, Mode::Restore)
+                .0
+                .len(),
+            24
+        );
+        assert_eq!(
+            preflight(&s.apps, &[1, 1, 99], &checked, Mode::Disable).0,
             vec![s.apps[1].id.clone()]
         );
+        s.apps[0].version.clear();
+        s.apps[1].version = "unknown".into();
+        let (ready, unknown) = preflight(&s.apps, &visible, &checked, Mode::Restore);
+        assert_eq!(ready.len(), 23);
+        assert_eq!(unknown, [&s.apps[0]]);
+        assert!(
+            preflight(&s.apps, &[1], &checked, Mode::Disable)
+                .0
+                .is_empty()
+        );
+        assert_eq!(preflight(&s.apps, &[1], &checked, Mode::Keep).0.len(), 1);
         assert!(Mode::Keep.operation("a".into()).is_none());
     }
 

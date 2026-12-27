@@ -30,7 +30,7 @@ impl Restore {
             let scope = if count == 0 {
                 "没有可还原的项目"
             } else {
-                "筛选不改变还原范围"
+                "浏览差异不会改变执行清单"
             };
             body = body.child(
                 v_flex()
@@ -82,7 +82,7 @@ impl Restore {
             .ok_text(if count == 0 {
                 "关闭".to_owned()
             } else {
-                format!("一键还原 {count} 项")
+                format!("还原全部 {count} 项")
             })
     }
 }
@@ -356,12 +356,42 @@ impl Single {
     }
 }
 
+pub(super) fn unverified(w: &mut Window, cx: &mut App, apps: &[&Package]) {
+    let rows: Vec<_> = apps.iter().map(|p| (p.name, p.id.clone())).collect();
+    w.open_alert_dialog(cx, move |dialog, w, cx| {
+        dialog
+            .confirm()
+            .centered()
+            .title("无法核实应用版本")
+            .description(
+                v_flex()
+                    .gap_3()
+                    .text_sm()
+                    .child("以下应用缺少有效的版本代码，未执行更改。请刷新设备后重试。")
+                    .child(
+                        div()
+                            .max_h(panels::list_height(w, 14., 20.))
+                            .children(
+                                rows.iter().map(|(name, id)| {
+                                    panels::row(cx).child(panels::app(name, id, cx))
+                                }),
+                            )
+                            .overflow_y_scrollbar()
+                            .id("unknown-versions"),
+                    ),
+            )
+            .show_cancel(false)
+            .ok_text("关闭")
+    });
+}
+
 pub(super) struct Batch {
     pub device: String,
     pub effect: Effect,
     pub verb: &'static str,
     pub apps: Vec<Item>,
     pub skipped: usize,
+    pub unverified: Vec<(String, String)>,
     pub notice: String,
 }
 impl Batch {
@@ -468,6 +498,14 @@ impl Batch {
                         )
                     })
             }))
+            .when(!self.unverified.is_empty(), |list| {
+                list.child(panels::heading(cx).child("以下应用版本未核实，本次跳过"))
+                    .children(
+                        self.unverified
+                            .iter()
+                            .map(|(name, id)| panels::row(cx).child(panels::app(name, id, cx))),
+                    )
+            })
             .overflow_y_scrollbar()
             .id("confirm-batch");
         let body = v_flex()
@@ -499,6 +537,12 @@ impl Batch {
                     )
                     .child(div().text_xs().child(self.summary())),
             )
+            .when(!self.unverified.is_empty(), |v| {
+                v.child(div().text_sm().text_color(cx.theme().danger).child(format!(
+                    "{} 项版本未核实，已列在清单末尾。请刷新后重新核对。",
+                    self.unverified.len()
+                )))
+            })
             .child(v_flex().child(heading).child(list))
             .child(notice(&self.notice, self.effect, cx))
             .when(self.effect != Effect::Keep, |v| {
@@ -548,6 +592,7 @@ mod tests {
             verb: "批量停用",
             apps,
             skipped: 3,
+            unverified: vec![],
             notice: String::new(),
         };
         assert_eq!(

@@ -121,7 +121,36 @@ fn isolated_install_disable_enable_uninstall_flow() {
     assert!(run(Action::Install(apk.clone(), "com.other".into())).is_err());
     assert!(wait("resume").is_ok());
     let calendar = "com.huawei.calendar".to_owned();
-    assert!(run(Action::Disable(calendar.clone())).is_ok());
+    // A new install cannot silently turn into an overwrite between review and submit.
+    assert!(
+        run(Action::Install(apk.clone(), id.clone()))
+            .unwrap_err()
+            .contains("覆盖")
+    );
+    let snap = bridge.scan(&dev).unwrap();
+    let confirmed = snap.apps.iter().find(|p| p.id == calendar).unwrap();
+    let verify = |p: &crate::adb::Package| {
+        bridge.execute_checked(
+            &dev,
+            10,
+            "Test Pad",
+            &Action::Disable(calendar.clone()),
+            Some(p),
+            || Ok(()),
+        )
+    };
+    let mut stale = confirmed.clone();
+    stale.version = "2".into();
+    assert!(verify(&stale).unwrap_err().contains("与确认时不同"));
+    stale = confirmed.clone();
+    stale.off = !stale.off;
+    assert!(verify(&stale).unwrap_err().contains("与确认时不同"));
+    stale = confirmed.clone();
+    stale.system = !stale.system;
+    assert!(verify(&stale).unwrap_err().contains("与确认时不同"));
+    stale.version.clear();
+    assert!(verify(&stale).unwrap_err().contains("版本代码"));
+    assert!(verify(confirmed).is_ok());
     assert!(run(Action::Enable(calendar.clone())).is_ok());
     assert!(run(Action::Uninstall(calendar)).is_err());
     let refuse = dir.path().join("refuse");

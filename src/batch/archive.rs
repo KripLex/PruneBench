@@ -106,12 +106,13 @@ impl Archive {
         let mut a = Self::default();
         let mut groups = std::collections::HashMap::new();
         let mut previous = None;
-        for line in file.lines() {
+        // Recover subsequent rows even if a write stopped midway through a UTF-8 character.
+        for line in file.split(b'\n') {
             let raw = line.map_err(|e| format!("读取历史失败。{e}"))?;
-            if raw.trim().is_empty() {
+            if raw.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let Some(row) = serde_json::from_str::<Record>(&raw).ok().filter(|r| {
+            let Some(row) = serde_json::from_slice::<Record>(&raw).ok().filter(|r| {
                 valid_package(&r.package)
                     && r.schema <= 1
                     && (r.schema == 1
@@ -256,7 +257,7 @@ mod tests {
             .append(true)
             .open(p.history_path())
             .unwrap()
-            .write_all(b"invalid\n")
+            .write_all(b"invalid\xff\n")
             .unwrap();
         let a = p.archive().unwrap();
         assert_eq!(a.damaged, 1);

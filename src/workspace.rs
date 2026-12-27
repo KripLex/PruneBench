@@ -117,7 +117,7 @@ pub(super) fn devices(protocol: &'static str, empty: bool, busy: bool, cx: &App)
         .mx_3()
         .mt_2()
         .mb_2()
-        .max_h(rems(7.5))
+        .max_h(rems(9.5))
         .flex_shrink_0()
         .overflow_y_scroll()
         .when(empty, |v| {
@@ -148,17 +148,25 @@ pub(super) fn device(
     Button::new(SharedString::from(format!("target-{id}")))
         .ghost()
         .w_full()
-        .h(rems(3.5))
+        .h(rems(4.625))
         .flex_shrink_0()
         .aria_selected(selected)
         .accessibility_label(format!("{name} {detail} {id}"))
-        .tooltip(id.to_owned())
+        .tooltip(if selected {
+            format!("查看设备信息 · {id}")
+        } else {
+            format!("{name} · {id}")
+        })
         .child(
             h_flex()
                 .w_full()
                 .gap_2()
                 .min_w_0()
-                .child(Icon::new(Glyph::Smartphone).text_color(cx.theme().muted_foreground))
+                .child(Icon::new(Glyph::Smartphone).text_color(if selected {
+                    accent(cx)
+                } else {
+                    cx.theme().muted_foreground
+                }))
                 .child(
                     v_flex()
                         .flex_1()
@@ -176,6 +184,21 @@ pub(super) fn device(
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(detail),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(if selected {
+                                    accent(cx)
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(format!(
+                                    "{} · {}",
+                                    list_ui::link(id),
+                                    list_ui::short_id(id)
+                                )),
                         ),
                 )
                 .when(selected || !online, |v| {
@@ -226,9 +249,12 @@ pub(super) fn destination(
     label: &'static str,
     count: Option<String>,
     active: bool,
+    reason: Option<&'static str>,
     cx: &App,
 ) -> Button {
-    let fg = if active {
+    let fg = if reason.is_some() {
+        cx.theme().muted_foreground
+    } else if active {
         accent(cx)
     } else {
         cx.theme().foreground
@@ -239,7 +265,11 @@ pub(super) fn destination(
         .h_8()
         .flex_shrink_0()
         .aria_selected(active)
-        .accessibility_label(label)
+        .accessibility_label(
+            reason.map_or_else(|| label.to_owned(), |why| format!("{label}，{why}")),
+        )
+        .disabled(reason.is_some())
+        .when_some(reason, |b, why| b.tooltip(why).opacity(0.7))
         .when(active, |b| b.bg(cx.theme().info.opacity(0.12)))
         .child(
             h_flex()
@@ -335,6 +365,39 @@ pub(super) fn tab(
 
 pub(super) fn tabs() -> Div {
     h_flex().px_5().pb_3().gap_1().flex_wrap().flex_shrink_0()
+}
+
+/// The header acts on visible rows only. A search must never replace the full plan.
+pub(super) fn toggle_visible(checked: &mut BTreeSet<String>, visible: BTreeSet<String>) {
+    if visible.is_subset(checked) {
+        checked.retain(|id| !visible.contains(id));
+    } else {
+        checked.extend(visible);
+    }
+}
+
+pub(super) fn selection_summary(total: usize, visible: usize, cx: &App) -> Div {
+    let hidden = total.saturating_sub(visible);
+    div().flex_1().text_color(accent(cx)).child(if hidden == 0 {
+        format!("已选 {total} 项")
+    } else {
+        format!("已选 {total} 项 · 筛选外 {hidden} 项")
+    })
+}
+
+pub(super) fn selected_toggle(active: bool, busy: bool, cx: &App) -> Button {
+    tab(
+        "selected-only",
+        if active {
+            "返回列表"
+        } else {
+            "仅看已选"
+        },
+        active,
+        cx,
+    )
+    .disabled(busy)
+    .tooltip("清除搜索并切换列表，保留勾选")
 }
 
 pub(super) fn batch_bar(cx: &App) -> Div {
@@ -457,6 +520,7 @@ pub(super) fn snapshot(
     device: String,
     current: String,
     baseline: String,
+    summary: Div,
     scope: &'static str,
     action: Button,
     cx: &App,
@@ -492,13 +556,14 @@ pub(super) fn snapshot(
                 .child(field("当前设备", device))
                 .child(field("应用清单", current))
                 .child(field("首次快照", baseline))
+                .child(summary)
                 .child(
                     v_flex()
                         .border_t_1()
                         .border_color(t.border)
-                        .mt_3()
-                        .pt_5()
-                        .gap_3()
+                        .mt_1()
+                        .pt_3()
+                        .gap_2()
                         .child(
                             div()
                                 .text_base()
@@ -521,4 +586,22 @@ pub(super) fn snapshot(
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeSet, toggle_visible};
+    #[test]
+    fn select_all_is_local_to_search_and_does_not_erase_other_choices() {
+        let mut checked = BTreeSet::from(["compass".to_owned()]);
+        let filtered = BTreeSet::from(["calculator".to_owned(), "clock".to_owned()]);
+        toggle_visible(&mut checked, filtered.clone());
+        assert_eq!(checked.len(), 3);
+        checked.remove("clock");
+        toggle_visible(&mut checked, filtered.clone());
+        assert_eq!(checked.len(), 3);
+        toggle_visible(&mut checked, filtered);
+        toggle_visible(&mut checked, BTreeSet::new());
+        assert_eq!(checked, BTreeSet::from(["compass".to_owned()]));
+    }
 }

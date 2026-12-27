@@ -8,7 +8,7 @@ impl Desk {
     }
 
     pub(super) fn navigate(&mut self, filter: Filter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || (self.filter == filter && filter != Filter::Review) {
             return;
         }
         if !self.filter.library() || !filter.library() {
@@ -17,28 +17,20 @@ impl Desk {
         self.checked.clear();
         self.filter = filter;
         self.group = 0;
-        self.only_suggested = false;
+        self.options.choice = Choice::All;
         self.refilter(true, cx);
         if matches!(filter, Filter::Review | Filter::Smart) {
             self.refresh(None, cx);
         }
     }
 
-    fn selectable(&self) -> BTreeSet<String> {
+    pub(super) fn selectable(&self) -> BTreeSet<String> {
         self.indices
             .iter()
             .filter_map(|&i| self.apps().get(i))
             .filter(|p| self.markable(p))
             .map(|p| p.id.clone())
             .collect()
-    }
-    pub(super) fn select_visible(&mut self, yes: bool, cx: &mut Context<Self>) {
-        self.checked = if yes {
-            self.selectable()
-        } else {
-            BTreeSet::new()
-        };
-        cx.notify();
     }
     pub(super) fn row_check(
         &self,
@@ -57,13 +49,14 @@ impl Desk {
                     } else {
                         this.checked.remove(&id);
                     }
-                    cx.notify();
+                    this.refilter(false, cx);
                 })),
         )
     }
     pub(super) fn check_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let n = self.selectable().len();
-        let count = self.checked.len();
+        let visible = self.selectable();
+        let n = visible.len();
+        let count = self.checked.intersection(&visible).count();
         div().w_8().flex_shrink_0().child(
             Checkbox::new("mark-visible")
                 .accessibility_label("全选筛选结果中可操作的应用")
@@ -71,7 +64,11 @@ impl Desk {
                 .checked(n > 0 && count == n)
                 .indeterminate(count > 0 && count < n)
                 .disabled(self.busy || n == 0)
-                .on_change(cx.listener(move |this, _, _, cx| this.select_visible(count < n, cx))),
+                .on_change(cx.listener(|this, _, _, cx| {
+                    let visible = this.selectable();
+                    workspace::toggle_visible(&mut this.checked, visible);
+                    this.refilter(false, cx);
+                })),
         )
     }
     pub(super) fn group_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -96,6 +93,9 @@ impl Desk {
                 )
                 .disabled(self.busy)
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.group == group {
+                        return;
+                    }
                     this.group = group;
                     this.checked.clear();
                     this.refilter(true, cx);
@@ -123,8 +123,8 @@ impl Desk {
             .child(div().text_xs().text_color(cx.theme().muted_foreground)
             .child("只列出原计划停用、当前却已启用的应用。若是你主动恢复的，可选中后点「保留启用」。"))
     }
-    fn planned(&self, mode: Mode) -> Vec<String> {
-        batch::plan(self.apps(), &self.indices, &self.checked, mode)
+    fn planned(&self, mode: Mode) -> (Vec<String>, Vec<&Package>) {
+        batch::preflight(self.apps(), &self.scope_indices, &self.checked, mode)
     }
     pub(super) fn batch_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let bar = workspace::batch_bar(cx);
@@ -158,8 +158,9 @@ impl Desk {
         }
         let review = self.filter == Filter::Review;
         let n = self.checked.len();
-        let on = self.planned(Mode::Disable).len();
-        let off = self.planned(Mode::Restore).len();
+        let (on, on_unknown) = self.planned(Mode::Disable);
+        let (off, off_unknown) = self.planned(Mode::Restore);
+        let (on, off) = (on.len(), off.len());
         let disabled = self.busy || self.profile.is_none();
         bar.child(
             Button::new("choose-visible")
@@ -167,13 +168,26 @@ impl Desk {
                 .ghost()
                 .disabled(self.busy)
                 .label("清空选择")
-                .on_click(cx.listener(|this, _, _, cx| this.select_visible(false, cx))),
+                .tooltip("清空全部勾选，包括筛选外的应用 · Esc")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.checked.clear();
+                    this.refilter(false, cx)
+                })),
         )
+        .child(workspace::selection_summary(
+            n,
+            self.selectable().intersection(&self.checked).count(),
+            cx,
+        ))
         .child(
-            div()
-                .flex_1()
-                .text_color(workspace::accent(cx))
-                .child(format!("已选 {n} 项")),
+            workspace::selected_toggle(self.only_selected, self.busy, cx).on_click(cx.listener(
+                |this, _, w, cx| {
+                    this.only_selected = !this.only_selected;
+                    this.options.choice = Choice::All;
+                    this.search.update(cx, |s, cx| s.set_value("", w, cx));
+                    this.refilter(true, cx);
+                },
+            )),
         )
         .when(review, |el| {
             el.child(
@@ -192,8 +206,12 @@ impl Desk {
                     .small()
                     .outline()
                     .icon(IconName::Play)
-                    .label(format!("批量恢复  {off}"))
-                    .disabled(disabled || off == 0)
+                    .label(if off == 0 && !off_unknown.is_empty() {
+                        "恢复受限…".to_owned()
+                    } else {
+                        format!("批量恢复  {off}")
+                    })
+                    .disabled(disabled || (off == 0 && off_unknown.is_empty()))
                     .on_click(
                         cx.listener(|this, _, w, cx| this.confirm_batch(Mode::Restore, w, cx)),
                     ),
@@ -204,12 +222,14 @@ impl Desk {
                 .small()
                 .with_variant(ButtonVariant::Info)
                 .icon(IconName::Pause)
-                .label(if review {
+                .label(if on == 0 && !on_unknown.is_empty() {
+                    "停用受限…".to_owned()
+                } else if review {
                     format!("重新停用  {on}")
                 } else {
                     format!("批量停用  {on}")
                 })
-                .disabled(disabled || on == 0)
+                .disabled(disabled || (on == 0 && on_unknown.is_empty()))
                 .on_click(cx.listener(|this, _, w, cx| this.confirm_batch(Mode::Disable, w, cx))),
         )
     }
@@ -220,9 +240,12 @@ impl Desk {
         if self.busy || (mode == Mode::Keep && self.filter != Filter::Review) {
             return;
         }
-        let ids = self.planned(mode);
+        let (ids, unknown) = self.planned(mode);
         let n = ids.len();
         if n == 0 {
+            if !unknown.is_empty() {
+                confirmation::unverified(window, cx, &unknown);
+            }
             return;
         }
         use confirmation::{Batch, Effect};
@@ -266,6 +289,10 @@ impl Desk {
             effect,
             verb,
             skipped: self.checked.len() - n,
+            unverified: unknown
+                .iter()
+                .map(|p| (p.name.to_owned(), p.id.clone()))
+                .collect(),
             apps: plan
                 .apps
                 .iter()
@@ -293,7 +320,7 @@ impl Desk {
         plan: batch::Approval,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || ids.is_empty() || self.planned(mode) != ids {
+        if self.busy || ids.is_empty() || self.planned(mode).0 != ids {
             return;
         }
         let Some(mut profile) = self.profile.clone() else {
@@ -345,7 +372,7 @@ impl Desk {
         if batch::Approval::capture(&device, s, &ids).as_ref() != Some(&plan) {
             return self.finish("设备或应用已变化，请重新确认批次。", true, cx);
         }
-        if let Some(p) = plan.apps.iter().find(|p| p.version.parse::<u64>().is_err()) {
+        if let Some(p) = plan.apps.iter().find(|p| !p.version_known()) {
             return self.finish(
                 format!(
                     "无法核实 {} 的版本代码，未开始批次，请刷新或单独核对。",

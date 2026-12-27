@@ -43,6 +43,9 @@ impl Package {
             self.name
         }
     }
+    pub(crate) fn version_known(&self) -> bool {
+        self.version.parse::<u64>().is_ok()
+    }
     pub(crate) fn can_change(&self) -> bool {
         self.allowed
     }
@@ -326,8 +329,8 @@ impl Bridge {
             }
             let app = before.apps.iter().find(|p| p.id == id);
             if let Some(expected) = approved {
-                if expected.version.parse::<u64>().is_err() {
-                    return Err("无法核实确认时的版本代码，批次已停止。".into());
+                if !expected.version_known() {
+                    return Err("无法核实确认时的版本代码，请刷新后重试。".into());
                 }
                 if app != Some(expected) {
                     return Err(format!(
@@ -335,6 +338,8 @@ impl Bridge {
                         expected.version
                     ));
                 }
+            } else if matches!(action, Action::Install(..)) && app.is_some() {
+                return Err("应用已安装，原确认没有授权覆盖。请刷新并重新确认。".into());
             }
             if !matches!(action, Action::Install(..)) {
                 let app = app.ok_or("应用已不存在，请刷新。")?;

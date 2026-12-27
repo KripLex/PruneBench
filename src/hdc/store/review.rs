@@ -181,6 +181,7 @@ impl Store {
         let mut log = self.lock_history()?;
         Self::ensure_tracked(&log, &b.id)?;
         let record = Record {
+            batch: None,
             time: now(),
             operation: "保留应用".into(),
             package: b.id.clone(),
@@ -205,6 +206,7 @@ mod tests {
         let store = Store::load_at(dir.path(), &t, &[app("a")], true, None).unwrap();
         let path = store.dir.join("history.jsonl");
         let event = |id: &str, op: &str| Record {
+            batch: None,
             operation: op.into(),
             package: app(id).id,
             version: Some(3),
@@ -233,6 +235,7 @@ mod tests {
     #[test]
     fn review_replays_only_verified_intent() {
         let event = |op: &str, status: &str| Record {
+            batch: None,
             operation: op.into(),
             status: status.into(),
             package: "com.demo.test".into(),

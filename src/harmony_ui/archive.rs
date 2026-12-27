@@ -5,7 +5,12 @@ fn identity(t: &Target) -> String {
 }
 
 impl Harmony {
-    pub(super) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_archive(
+        &mut self,
+        batches: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(store), Some(target)) = (self.store.clone(), self.target.clone()) else {
             return;
         };
@@ -19,13 +24,27 @@ impl Harmony {
         let header = identity(&target);
         let snapshot = store.summary();
         let path = store.folder().join("history.jsonl").display().to_string();
-        let job = cx.background_spawn(async move { store.history() });
+        let job = cx.background_spawn(async move {
+            store.check(&target)?;
+            store.history()
+        });
         cx.spawn_in(window, async move |weak, cx| {
             let result = job.await;
             weak.update_in(cx, |this, w, cx| {
                 let history = match result {
                     Ok(records) => records,
-                    Err(e) => return this.finish(Err(e), cx),
+                    Err(e) => {
+                        if batches && let Some((_, report)) = this.unsaved_report() {
+                            crate::archive_ui::Journal {
+                                device: header,
+                                baseline: snapshot,
+                                warning: e.clone(),
+                                content: crate::archive_ui::Content::Batches(vec![report]),
+                            }
+                            .open(w, cx);
+                        }
+                        return this.finish(Err(e), cx);
+                    }
                 };
                 this.busy = false;
                 (this.status, this.error) = previous;
@@ -46,15 +65,50 @@ impl Harmony {
                         if history.damaged.len() > 5 { "…" } else { "" }
                     );
                 }
+                let content = if batches {
+                    let fallback = this.unsaved_report();
+                    let mut reports = history
+                        .batches()
+                        .into_iter()
+                        .filter(|r| {
+                            !fallback
+                                .as_ref()
+                                .is_some_and(|(id, _)| r.id.as_ref() == Some(id))
+                        })
+                        .map(|r| crate::archive_ui::Report {
+                            title: r.operation,
+                            note: if r.incomplete {
+                                "批次记录不完整，请刷新设备核对实际状态。".into()
+                            } else if r.id.is_none() {
+                                "旧记录按操作与时间推断分组，可能缺少未执行项。".into()
+                            } else {
+                                String::new()
+                            },
+                            rows: r.rows.into_iter().map(Item::from).collect(),
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some((_, report)) = fallback {
+                        reports.insert(0, report);
+                    }
+                    Content::Batches(reports)
+                } else {
+                    Content::History {
+                        rows: history
+                            .records
+                            .into_iter()
+                            .rev()
+                            .filter(|r| r.status != "未执行")
+                            .map(Item::from)
+                            .collect(),
+                        file: path,
+                        harmony: true,
+                    }
+                };
                 Journal {
                     device: header,
                     baseline: format!("首次快照 · {snapshot}"),
                     warning,
-                    content: Content::History {
-                        rows: history.records.into_iter().rev().map(Item::from).collect(),
-                        file: path,
-                        harmony: true,
-                    },
+                    content,
                 }
                 .open(w, cx);
             })

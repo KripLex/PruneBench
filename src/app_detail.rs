@@ -74,7 +74,16 @@ impl Desk {
         let mut fields = vec![
             ("主要用途", purpose.to_owned()),
             ("停用影响", impact.to_owned()),
-            ("精简建议", tip.to_owned()),
+            (
+                "精简建议",
+                if p.off {
+                    "已停用，若需恢复此功能可在应用库中启用。".to_owned()
+                } else if protected || self.facts.linked.contains(&id) || !p.can_change() {
+                    decision.to_owned()
+                } else {
+                    tip.to_owned()
+                },
+            ),
         ];
         if let Some(detail) = d.filter(|d| d.risk != a.risk) {
             fields.push((
@@ -88,6 +97,11 @@ impl Desk {
             ("设备采样", a.activity.to_string()),
             ("服务依赖", linked.to_owned()),
         ]);
+        let owner = cx.weak_entity();
+        let selected = self.markable(p).then(|| self.checked.contains(&id));
+        let package = p.clone();
+        let device = self.selected.clone();
+        let scope = self.filter;
         panels::Detail {
             name: title,
             package: id,
@@ -97,6 +111,28 @@ impl Desk {
             decision,
             fields,
         }
-        .open(window, cx);
+        .open(window, cx, selected, move |cx| {
+            owner
+                .update(cx, |view, cx| {
+                    if view.busy
+                        || view.selected != device
+                        || view.filter != scope
+                        || !view
+                            .indices
+                            .iter()
+                            .any(|&ix| view.apps().get(ix) == Some(&package))
+                        || !view.markable(&package)
+                    {
+                        return;
+                    }
+                    if selected == Some(true) {
+                        view.checked.remove(&package.id);
+                    } else {
+                        view.checked.insert(package.id.clone());
+                    }
+                    view.refilter(false, cx);
+                })
+                .ok();
+        });
     }
 }

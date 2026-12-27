@@ -725,18 +725,24 @@ mod tests {
         assert_eq!(archive.count(), 3);
         pair.retain(|app| app.id != "com.huawei.hmos.settings");
         assert_eq!(pair.len(), 2);
-        let remove = |b: &Bundle| {
+        let first_batch = store::Position::new(2);
+        let retry = store::Position::new(1);
+        let remove = |b: &Bundle, position: store::Position| {
             archive
+                .for_step(position)
                 .execute(&h, &t, &Action::Remove(b.clone()), Source::Batch)
                 .result
         };
-        remove(&pair[0]).unwrap();
+        remove(&pair[0], first_batch.clone()).unwrap();
         let switched = dir.path().join("switched");
         fs::write(&switched, "").unwrap();
-        assert!(matches!(remove(&pair[1]), Err(StepError::Halt(_))));
+        assert!(matches!(
+            remove(&pair[1], first_batch.at(1)),
+            Err(StepError::Halt(_))
+        ));
         assert!(!dir.path().join("compass-removed").exists());
         fs::remove_file(switched).unwrap();
-        remove(&pair[1]).unwrap();
+        remove(&pair[1], retry.clone()).unwrap();
         let (_, mut current) = h.list("TEST123").unwrap();
         for app in &mut current {
             app.flags = Some(h.inspect(&t, &app.id).unwrap());
@@ -744,6 +750,12 @@ mod tests {
         assert_eq!(current.len(), 1);
         let reopened = Store::load_at(dir.path(), &t, &current, true, None).unwrap();
         assert_eq!(reopened.count(), 3);
+        let reports = reopened.history().unwrap().batches();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].id.as_ref(), Some(&retry.id));
+        assert_eq!(reports[1].id.as_ref(), Some(&first_batch.id));
+        assert_eq!(reports[1].rows[1].status, "未核实");
+        assert!(reports.iter().all(|r| !r.incomplete));
         let records = reopened.history().unwrap().records;
         assert_eq!(records.len(), 3);
         assert_eq!(records[1].status, "未核实");
@@ -821,8 +833,9 @@ mod tests {
         let repeat =
             |b: &Bundle| archive.execute(&h, &t, &Action::Remove(b.clone()), Source::Recheck);
         assert!(repeat(&pair[0]).result.is_err());
-        remove(&pair[0]).unwrap();
-        remove(&pair[1]).unwrap();
+        let later = store::Position::new(2);
+        remove(&pair[0], later.clone()).unwrap();
+        remove(&pair[1], later.at(1)).unwrap();
         fs::remove_file(dir.path().join("removed")).unwrap();
         fs::remove_file(dir.path().join("compass-removed")).unwrap();
         fs::write(dir.path().join("rebooted"), "").unwrap();

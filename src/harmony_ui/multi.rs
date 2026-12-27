@@ -38,6 +38,17 @@ impl Plan {
             "卸载"
         }
     }
+    fn operation(&self) -> &'static str {
+        if self.recheck {
+            "重新卸载"
+        } else if self.rollback {
+            "快照还原"
+        } else if self.restore {
+            "批量恢复"
+        } else {
+            "批量卸载"
+        }
+    }
     fn target_label(&self) -> String {
         format!(
             "{} · {} · 用户 {}",
@@ -60,6 +71,7 @@ impl Entry {
     }
 }
 pub(super) struct Batch {
+    position: crate::hdc::store::Position,
     plan: Plan,
     entries: Vec<Entry>,
     finished: bool,
@@ -103,7 +115,7 @@ impl Batch {
 }
 
 impl Harmony {
-    fn selectable(&self, b: &Bundle) -> bool {
+    pub(super) fn selectable(&self, b: &Bundle) -> bool {
         if self.scope == Scope::Smart {
             self.suggest(b)
         } else {
@@ -127,7 +139,10 @@ impl Harmony {
             return None;
         }
         let apps = self
-            .eligible()
+            .scope_indices
+            .iter()
+            .filter_map(|&i| self.displayed().get(i))
+            .filter(|b| self.selectable(b))
             .filter(|b| self.checked.contains(&b.id))
             .cloned()
             .collect::<Vec<_>>();
@@ -160,13 +175,16 @@ impl Harmony {
                     } else {
                         this.checked.remove(&id);
                     }
-                    cx.notify();
+                    this.filter(false, cx);
                 })),
         )
     }
     pub(super) fn check_all(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let total = self.eligible().count();
-        let count = self.checked.len();
+        let count = self
+            .eligible()
+            .filter(|b| self.checked.contains(&b.id))
+            .count();
         div().w_6().flex_shrink_0().child(
             Checkbox::new("hdc-check-all")
                 .accessibility_label("全选筛选结果中可操作的应用")
@@ -179,12 +197,8 @@ impl Harmony {
                         return;
                     }
                     let ids = this.eligible_ids();
-                    if ids == this.checked {
-                        this.checked.clear()
-                    } else {
-                        this.checked = ids
-                    }
-                    cx.notify();
+                    workspace::toggle_visible(&mut this.checked, ids);
+                    this.filter(false, cx);
                 })),
         )
     }
@@ -221,17 +235,29 @@ impl Harmony {
                 .ghost()
                 .small()
                 .label("清空选择")
+                .tooltip("清空全部勾选，包括筛选外的应用 · Esc")
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.checked.clear();
-                    cx.notify()
+                    this.filter(false, cx)
                 })),
         )
+        .child(workspace::selection_summary(
+            count,
+            self.eligible()
+                .filter(|b| self.checked.contains(&b.id))
+                .count(),
+            cx,
+        ))
         .child(
-            div()
-                .flex_1()
-                .text_color(workspace::accent(cx))
-                .child(format!("已选 {count} 项")),
+            workspace::selected_toggle(self.only_selected, self.busy, cx).on_click(cx.listener(
+                |this, _, w, cx| {
+                    this.only_selected = !this.only_selected;
+                    this.options.choice = Choice::All;
+                    this.search.update(cx, |s, cx| s.set_value("", w, cx));
+                    this.filter(true, cx);
+                },
+            )),
         )
         .child(
             Button::new("hdc-batch")
@@ -275,6 +301,7 @@ impl Harmony {
             effect,
             verb,
             skipped: 0,
+            unverified: vec![],
             apps: plan
                 .apps
                 .iter()
@@ -339,7 +366,9 @@ impl Harmony {
             Source::Batch
         };
         let target = plan.target.clone();
+        let position = crate::hdc::store::Position::new(plan.apps.len());
         self.batch = Some(Batch {
+            position: position.clone(),
             plan,
             entries: vec![],
             finished: false,
@@ -375,13 +404,21 @@ impl Harmony {
                             }
                         );
                         cx.notify();
-                        Some(op)
+                        Some((op, ix))
                     })
                     .ok()
                     .flatten();
-                let Some(op) = op else { break };
-                let result =
-                    Self::run_action(&weak, cx, &bridge, &target, store.clone(), &op, source).await;
+                let Some((op, ix)) = op else { break };
+                let result = Self::run_action(
+                    &weak,
+                    cx,
+                    &bridge,
+                    &target,
+                    store.for_step(position.at(ix)),
+                    &op,
+                    source,
+                )
+                .await;
                 let result = match result {
                     Ok(result) => result,
                     Err(reason) => {
@@ -416,8 +453,45 @@ impl Harmony {
                     return;
                 }
             }
+            let tail = weak
+                .update(cx, |view, _| {
+                    let batch = view.batch.as_ref()?;
+                    let done = batch.entries.len();
+                    if done == batch.plan.apps.len() {
+                        return None;
+                    }
+                    let why = batch.warning.clone().unwrap_or_else(|| {
+                        if view.stopping {
+                            "用户停止批次".into()
+                        } else {
+                            "前一项未核实，批次已停止".into()
+                        }
+                    });
+                    Some((
+                        position.at(done),
+                        batch.plan.apps[done..].to_vec(),
+                        batch.plan.operation(),
+                        why,
+                    ))
+                })
+                .ok()
+                .flatten();
+            let saved = if let Some((pos, apps, operation, reason)) = tail {
+                cx.background_spawn(async move {
+                    store.log_remaining(&target, &pos, &apps, operation, &reason)
+                })
+                .await
+            } else {
+                Ok(())
+            };
             weak.update(cx, |view, cx| {
                 let Some(batch) = &mut view.batch else { return };
+                if let Err(e) = saved {
+                    batch.warning = Some(format!(
+                        "{} {e}",
+                        batch.warning.as_deref().unwrap_or_default()
+                    ));
+                }
                 batch.finished = true;
                 let summary = batch.summary();
                 let errors = batch.warning.is_some()
@@ -431,9 +505,10 @@ impl Harmony {
         })
         .detach();
     }
-    pub(super) fn show_results(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(batch) = &self.batch else { return };
-        use crate::archive_ui::{Content, Item, Journal, Report};
+    pub(super) fn unsaved_report(&self) -> Option<(String, crate::archive_ui::Report)> {
+        let batch = self.batch.as_ref()?;
+        let warning = batch.warning.as_ref()?;
+        use crate::archive_ui::{Item, Report};
         let stopped = batch.entries.len() < batch.plan.apps.len();
         let rows = batch
             .plan
@@ -455,6 +530,8 @@ impl Harmony {
                     version: app.flags.as_ref().map(|f| f.version.to_string()),
                     time: String::new(),
                     source: String::new(),
+                    position: Some(i + 1),
+                    batch_id: Some(batch.position.id.clone()),
                 }
             })
             .collect();
@@ -463,20 +540,14 @@ impl Harmony {
             batch.plan.verb(),
             if stopped { "已停止" } else { "已结束" }
         );
-        Journal {
-            device: batch.plan.target_label(),
-            baseline: self.store.as_ref().map_or_else(
-                || "首次快照暂不可用".into(),
-                |s| format!("首次快照 · {}", s.summary()),
-            ),
-            warning: batch.warning.clone().unwrap_or_default(),
-            content: Content::Batches(vec![Report {
+        Some((
+            batch.position.id.clone(),
+            Report {
                 title,
-                note: String::new(),
+                note: format!("本次会话的结果 · {warning}"),
                 rows,
-            }]),
-        }
-        .open(window, cx);
+            },
+        ))
     }
 }
 
@@ -493,6 +564,7 @@ mod tests {
             })
             .collect();
         Batch {
+            position: crate::hdc::store::Position::new(3),
             plan: Plan {
                 target: Target {
                     serial: "USB".into(),

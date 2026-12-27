@@ -503,7 +503,7 @@ impl Original {
                 continue;
             };
             // Compare metadata independently of enabled state and rollback eligibility.
-            if version.is_empty() || p.version.is_empty() {
+            if version.is_empty() || !p.version_known() {
                 delta.unavailable.push(id.clone());
             } else if p.version != *version {
                 delta.versions.push(id.clone());
@@ -516,6 +516,8 @@ impl Original {
             }
             if p.system != *sys || !p.can_change() || !crate::adb::valid_package(id) {
                 delta.blocked.push(id.clone());
+            } else if !p.version_known() {
+                delta.unverified.push(id.clone());
             } else if *off {
                 delta.disable.push(id.clone());
             } else {
@@ -531,6 +533,7 @@ pub struct Delta {
     pub versions: Vec<String>,
     pub types: Vec<String>,
     pub unavailable: Vec<String>,
+    pub unverified: Vec<String>,
     pub enable: Vec<String>,
     pub disable: Vec<String>,
     pub blocked: Vec<String>,
@@ -675,8 +678,8 @@ mod tests {
         assert_eq!(d.versions, ["com.a", "com.c"]);
         assert_eq!(d.types, ["com.a", "com.c"]);
         assert_eq!(d.unavailable, ["com.b"]);
-        assert!(d.enable.is_empty());
-        assert_eq!(d.disable, ["com.b"]);
+        assert!(d.enable.is_empty() && d.disable.is_empty());
+        assert_eq!(d.unverified, ["com.b"]);
         assert_eq!(d.blocked, ["com.a"]);
         s.user = 10;
         assert!(

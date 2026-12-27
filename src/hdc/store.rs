@@ -1,7 +1,9 @@
 //! Per-device HDC baseline and append-only operation history. No package payloads.
 use super::{Action, Bundle, Hdc, Outcome, StepError, Target, valid};
 use serde::{Deserialize, Serialize};
+mod batches;
 mod review;
+pub(crate) use batches::Position;
 pub(crate) use review::Review;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,10 +44,13 @@ struct Baseline {
 pub(crate) struct Store {
     dir: PathBuf,
     first: Arc<Baseline>,
+    position: Option<Position>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Position>,
     pub time: String,
     pub operation: String,
     pub package: String,
@@ -255,6 +260,7 @@ impl Store {
             write().map_err(|e| format!("无法保存首次快照。{e}"))?;
         }
         Ok(Self {
+            position: None,
             first: Arc::new(Self::read(&path, t)?),
             dir,
         })
@@ -301,6 +307,11 @@ impl Store {
         }
         Ok(())
     }
+    pub fn observed_changes(&self, apps: &[Bundle]) -> Option<Preview> {
+        apps.iter()
+            .all(|b| b.flags.is_some())
+            .then(|| self.first.diff(apps, &[]))
+    }
     pub fn preview(&self, h: &Hdc, t: &Target, apps: &[Bundle]) -> Result<Preview, StepError> {
         self.check(t)?;
         if apps.iter().any(|b| b.flags.is_none()) {
@@ -342,7 +353,9 @@ impl Store {
                 Ok(r)
                     if valid(&r.package)
                         && !r.time.trim().is_empty()
-                        && matches!(r.status.as_str(), "已核实" | "未成功" | "未核实")
+                        && r.batch.as_ref().is_none_or(Position::valid)
+                        && (matches!(r.status.as_str(), "已核实" | "未成功" | "未核实")
+                            || (r.status == "未执行" && r.batch.is_some()))
                         && matches!(
                             r.operation.as_str(),
                             "卸载"
@@ -403,6 +416,7 @@ impl Store {
         Ok((
             log,
             Record {
+                batch: self.position.clone(),
                 time: now(),
                 operation,
                 package,
@@ -418,8 +432,11 @@ impl Store {
             Ok(v) => v,
             Err(reason) => {
                 return Execution {
+                    log_error: self
+                        .position
+                        .as_ref()
+                        .map(|_| format!("未能写入批次记录。{reason}")),
                     result: Err(StepError::Halt(reason)),
-                    log_error: None,
                 };
             }
         };
@@ -469,6 +486,9 @@ impl Store {
         Ok(log)
     }
     fn append(log: &mut fs::File, record: &Record) -> std::io::Result<()> {
+        Self::append_all(log, std::slice::from_ref(record))
+    }
+    fn append_all(log: &mut fs::File, records: &[Record]) -> std::io::Result<()> {
         let mut bytes = Vec::new();
         if log.metadata()?.len() > 0 {
             log.seek(SeekFrom::End(-1))?;
@@ -478,8 +498,10 @@ impl Store {
                 bytes.push(b'\n');
             }
         }
-        serde_json::to_writer(&mut bytes, record)?;
-        bytes.push(b'\n');
+        for record in records {
+            serde_json::to_writer(&mut bytes, record)?;
+            bytes.push(b'\n');
+        }
         log.write_all(&bytes)?;
         log.sync_data()
     }

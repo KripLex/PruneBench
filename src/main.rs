@@ -7,9 +7,12 @@ mod command;
 mod confirmation;
 mod harmony_ui;
 mod hdc;
+mod list_ui;
 mod matepad;
+use list_ui::Choice;
 mod panels;
 mod smart_ui;
+mod snapshot_ui;
 mod workspace;
 use analysis::{Facts, Original, Risk, assess};
 mod apk;
@@ -86,7 +89,8 @@ struct Desk {
     scene: usize,
     facts: Facts,
     original: Option<Original>,
-    only_suggested: bool,
+    recent: String,
+    options: list_ui::Options,
     group: u8,
     profile: Option<Profile>,
     checked: BTreeSet<String>,
@@ -95,6 +99,8 @@ struct Desk {
     stopping: bool,
     search: Entity<InputState>,
     _sub: Subscription,
+    scope_indices: Vec<usize>,
+    only_selected: bool,
     indices: Vec<usize>,
     scroll: UniformListScrollHandle,
     busy: bool,
@@ -124,7 +130,8 @@ impl Desk {
             scene: 1,
             facts: Facts::default(),
             original: None,
-            only_suggested: false,
+            recent: String::new(),
+            options: Default::default(),
             group: 0,
             profile: None,
             checked: BTreeSet::new(),
@@ -133,6 +140,8 @@ impl Desk {
             stopping: false,
             search,
             _sub: sub,
+            scope_indices: vec![],
+            only_selected: false,
             indices: vec![],
             scroll: UniformListScrollHandle::new(),
             busy: false,
@@ -146,33 +155,31 @@ impl Desk {
     fn apps(&self) -> &[Package] {
         self.data.as_ref().map_or(&[], |s| s.apps.as_slice())
     }
+    fn set_options(&mut self, options: list_ui::Options, cx: &mut Context<Self>) {
+        self.options = options;
+        self.refilter(true, cx);
+    }
     fn refilter(&mut self, reset: bool, cx: &mut Context<Self>) {
         let text = self.search.read(cx).value().trim().to_lowercase();
-        self.indices = self
+        self.scope_indices = self
             .apps()
             .iter()
             .enumerate()
             .filter(|(_, p)| {
                 self.filter.matches(p)
-                    && (self.filter != Filter::Smart || !self.only_suggested || self.suggest(p))
                     && (self.filter != Filter::Groups || self.group == 0 || self.group == p.batch)
                     && (self.filter != Filter::Review
                         || self
                             .profile
                             .as_ref()
                             .is_some_and(|profile| profile.changed(p)))
-                    && (text.is_empty()
-                        || p.id.to_lowercase().contains(&text)
-                        || p.name.to_lowercase().contains(&text)
-                        || self.matches_detail(p, &text)
-                        || (p.batch > 0 && format!("第{}批", p.batch).contains(&text)))
             })
             .map(|(i, _)| i)
             .collect();
         if self.filter == Filter::Smart
             && let Some(s) = &self.data
         {
-            self.indices.sort_by_key(|&i| {
+            self.scope_indices.sort_by_key(|&i| {
                 let p = &s.apps[i];
                 let hint = assess(p, &self.facts, self.scene);
                 (
@@ -187,7 +194,7 @@ impl Desk {
             && let Some(snap) = &self.data
         {
             // Put packages re-enabled by the OS first, then follow the batch order.
-            self.indices.sort_by_key(|&ix| {
+            self.scope_indices.sort_by_key(|&ix| {
                 let p = &snap.apps[ix];
                 (
                     p.off,
@@ -196,13 +203,29 @@ impl Desk {
                 )
             });
         }
-        if let Some(snap) = &self.data {
-            let indices = &self.indices;
-            self.checked
-                .retain(|id| indices.iter().any(|&ix| snap.apps[ix].id == *id));
-        } else {
-            self.checked.clear();
+        if self.options.by_package
+            && let Some(s) = &self.data
+        {
+            self.scope_indices
+                .sort_by(|&a, &b| s.apps[a].id.cmp(&s.apps[b].id));
         }
+        self.only_selected &= !self.checked.is_empty();
+        self.indices = self
+            .scope_indices
+            .iter()
+            .copied()
+            .filter(|&ix| {
+                let p = &self.apps()[ix];
+                (!self.only_selected || self.checked.contains(&p.id))
+                    && (self.options.choice == Choice::All
+                        || self.options.choice.matches(self.category(p)))
+                    && (text.is_empty()
+                        || p.id.to_lowercase().contains(&text)
+                        || p.name.to_lowercase().contains(&text)
+                        || self.matches_detail(p, &text)
+                        || (p.batch > 0 && format!("第{}批", p.batch).contains(&text)))
+            })
+            .collect();
         if reset && !self.indices.is_empty() {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -281,7 +304,16 @@ impl Desk {
                     bridge.1.stage(9)?;
                     let original = Original::load(&dir, dev, &snap, &facts)?;
                     let profile = Profile::open(dev, &snap, &boot, checking);
-                    Ok::<_, String>((snap, profile, facts, original))
+                    let recent = profile
+                        .as_ref()
+                        .map(|p| {
+                            snapshot_ui::load(
+                                &p.history_path().with_extension("preview.json"),
+                                &original.time.to_string(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    Ok::<_, String>((snap, profile, facts, original, recent))
                 })
                 .transpose();
             Ok::<_, String>((list, current, result))
@@ -315,7 +347,8 @@ impl Desk {
                         this.selected = current;
                         match result {
                             Err(msg) => this.finish(msg, true, cx),
-                            Ok(Some((data, profile, facts, original))) => {
+                            Ok(Some((data, profile, facts, original, recent))) => {
+                                this.recent = recent;
                                 this.original = Some(original);
                                 this.facts = facts;
                                 let n = data.apps.len();
@@ -365,7 +398,7 @@ impl Desk {
                 }
                 this.refilter(true, cx);
                 if checking {
-                    this.select_visible(true, cx);
+                    this.checked = this.selectable();
                 }
             })
             .ok();
@@ -378,6 +411,9 @@ impl Desk {
         }
         if self.busy || window.has_active_dialog(cx) {
             return;
+        }
+        if !self.checked.is_empty() {
+            return self.finish("请先清空批量选择，再拖入 APK。", true, cx);
         }
         if self.data.is_none() {
             self.finish("请先连接并选择设备。", true, cx);
@@ -407,7 +443,7 @@ impl Desk {
         .detach();
     }
     fn choose_file(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || (install && self.profile.is_none()) {
+        if self.busy || (install && (self.profile.is_none() || !self.checked.is_empty())) {
             return;
         }
         let prompt = if install {
@@ -493,7 +529,7 @@ impl Desk {
     }
     fn confirm(&self, op: Operation, window: &mut Window, cx: &mut Context<Self>) {
         use confirmation::{Effect, Item, Single};
-        if self.busy || self.profile.is_none() {
+        if self.busy || self.profile.is_none() || !self.checked.is_empty() {
             return;
         }
         let (Some(dev), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
@@ -503,6 +539,13 @@ impl Desk {
         let user = data.user;
         let id = op.id();
         let installed = data.apps.iter().find(|p| p.id == id);
+        if let Some(p) = installed
+            && !p.version_known()
+        {
+            confirmation::unverified(window, cx, &[p]);
+            return;
+        }
+        let expected = installed.cloned();
         let keyboard = id == "com.baidu.input_huawei";
         let (effect, notice) = match &op {
             Operation::Install(..) if installed.is_some() => (
@@ -559,11 +602,19 @@ impl Desk {
         };
         let action = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, w, cx| {
+            let expected = expected.clone();
             let (op, dev, model, action) = (op.clone(), dev.clone(), model.clone(), action.clone());
             preview.render(dialog, w, cx).on_ok(move |_, _, cx| {
                 action
                     .update(cx, |view, cx| {
-                        view.execute(dev.clone(), user, model.clone(), op.clone(), cx)
+                        view.execute(
+                            dev.clone(),
+                            user,
+                            model.clone(),
+                            op.clone(),
+                            expected.clone(),
+                            cx,
+                        )
                     })
                     .ok();
                 true
@@ -576,9 +627,10 @@ impl Desk {
         user: u32,
         model: String,
         op: Operation,
+        expected: Option<Package>,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.selected.as_ref() != Some(&d) {
+        if self.busy || !self.checked.is_empty() || self.selected.as_ref() != Some(&d) {
             return;
         }
         let Some(mut profile) = self.profile.clone() else {
@@ -597,13 +649,14 @@ impl Desk {
             self.start(format!("正在{line}，请留意设备提示…"), cx);
         }
         let bridge = self.watch_adb(bridge, false, cx);
-        let previous = self.apps().iter().find(|p| p.id == op.id()).cloned();
+        let previous = expected;
         let job = cx.background_spawn(async move {
             let mut log = match profile.reserve() {
                 Ok(log) => log,
                 Err(e) => return Some(((None, format!("未执行操作，请刷新。{e}"), true), None)),
             };
-            let result = bridge.execute_checked(&d, user, &model, &op, None, || profile.check());
+            let result = bridge
+                .execute_checked(&d, user, &model, &op, previous.as_ref(), || profile.check());
             if bridge.1.state().cancelled {
                 return None;
             }
@@ -728,11 +781,78 @@ impl Desk {
                     cx,
                 )
                 .disabled(self.busy || d.state != "device")
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.refresh(Some(device.clone()), cx)),
-                ),
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if chosen && let Some(s) = &this.data {
+                        let system = s.apps.iter().filter(|p| p.system).count();
+                        let disabled = s.apps.iter().filter(|p| p.off).count();
+                        list_ui::device_info(
+                            w,
+                            cx,
+                            s.model.clone(),
+                            device.serial.clone(),
+                            vec![
+                                (
+                                    "连接方式",
+                                    format!(
+                                        "ADB · {} · {}",
+                                        list_ui::link(&device.serial),
+                                        device.status()
+                                    ),
+                                ),
+                                (
+                                    "系统",
+                                    format!(
+                                        "{} · Android API {} · 用户 {}",
+                                        s.brand.to_uppercase(),
+                                        s.api,
+                                        s.user
+                                    ),
+                                ),
+                                (
+                                    "应用清单",
+                                    format!(
+                                        "共 {} 项 · 系统 {system} · 第三方 {} · 已停用 {disabled}",
+                                        s.apps.len(),
+                                        s.apps.len() - system
+                                    ),
+                                ),
+                                (
+                                    "首次快照",
+                                    this.original.as_ref().map_or_else(
+                                        || "暂不可用".to_string(),
+                                        |o| {
+                                            format!(
+                                                "{} · {} 项",
+                                                batch::archive::local_time(o.time as i64),
+                                                o.apps.len()
+                                            )
+                                        },
+                                    ),
+                                ),
+                                (
+                                    "设备档案",
+                                    if this.profile.is_some() {
+                                        "已载入"
+                                    } else {
+                                        "不可用，仅可查看"
+                                    }
+                                    .to_string(),
+                                ),
+                            ],
+                        );
+                    } else {
+                        this.refresh(Some(device.clone()), cx)
+                    }
+                })),
             );
         }
+        let waiting = self.busy.then_some(
+            if self.progress.as_ref().is_some_and(|p| p.state().stage != 0) {
+                "扫描完成后可用"
+            } else {
+                "当前操作结束后可用"
+            },
+        );
         let item = |id, icon, filter: Filter, count: Option<usize>| {
             let library = filter == Filter::All;
             destination(
@@ -741,15 +861,22 @@ impl Desk {
                 if library { "应用库" } else { filter.label() },
                 count.map(|n| n.to_string()),
                 self.filter == filter || (library && self.filter.library()),
+                waiting,
                 cx,
             )
-            .disabled(self.busy)
             .on_click(cx.listener(move |this, _, w, cx| this.navigate(filter, w, cx)))
         };
         let archive = |id, icon, label, batches| {
-            destination(id, icon, label, None, false, cx)
-                .disabled(self.busy || self.profile.is_none())
-                .on_click(cx.listener(move |this, _, w, cx| this.open_archive(batches, w, cx)))
+            destination(
+                id,
+                icon,
+                label,
+                None,
+                false,
+                waiting.or_else(|| self.profile.is_none().then_some("连接设备并完成扫描后可用")),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.open_archive(batches, w, cx)))
         };
         let nav = workspace::navigation(cx)
             .child(section("应用管理", cx))
@@ -776,7 +903,9 @@ impl Desk {
                     Filter::Review,
                     self.profile.as_ref().map(|_| self.changed_count()),
                 )
-                .tooltip("立即核对停用状态，不会重启设备或自动停用"),
+                .when(!self.busy, |b| {
+                    b.tooltip("立即核对停用状态，不会重启设备或自动停用")
+                }),
             )
             .child(item("snapshot", Glyph::Database, Filter::Snapshot, None))
             .child(workspace::archives(
@@ -882,11 +1011,18 @@ impl Desk {
             .into_any_element();
         };
         let off = s.apps.iter().filter(|p| p.off).count();
+        let diff = o.diff(s);
+        let note = if diff.unavailable.is_empty() {
+            "各类按应用计数，同一应用可能有多项变化。".into()
+        } else {
+            format!("有 {} 个版本未知，未计入版本变化。", diff.unavailable.len())
+        };
         workspace::snapshot(o.identity(),
             format!("{} 个应用 · 已停用 {off} 个 · {}",s.apps.len(),s.brand.to_uppercase()),
             format!("{} · {} 个应用{}",batch::archive::local_time(o.time as i64),o.apps.len(), if o.historical {" · 已关联精简前记录"} else {""}),
+            snapshot_ui::section(Some(snapshot_ui::Counts::android(&diff)),note,&self.recent,cx),
             "仅还原符合条件的启用和停用状态。新增、缺失、类型变化及受保护的应用会跳过，版本不会回退。",
-            Button::new("baseline").primary().icon(IconName::Undo).label("还原快照…")
+            Button::new("baseline").primary().icon(IconName::Undo).label("预览快照差异…")
                 .disabled(self.busy || self.profile.is_none())
                 .on_click(cx.listener(|this, _, w, cx| this.preview_original(w,cx))), cx).into_any_element()
     }
@@ -896,10 +1032,9 @@ impl Desk {
         let smart = self.filter == Filter::Smart;
         let hint = assess(p, &self.facts, self.scene);
         let risk_color = workspace::risk_color(hint.risk, cx);
-        let background = cx.theme().muted;
         let kind = if p.system { "系统" } else { "第三方" };
         let id = p.id.clone();
-        let id_copy = id.clone();
+        let compact = self.options.compact;
         let off = p.off;
         let mut buttons = h_flex().w(rems(11.5)).flex_shrink_0().justify_end().gap_2();
         let app = p.clone();
@@ -927,7 +1062,11 @@ impl Desk {
                     .small()
                     .outline()
                     .label(act.label())
-                    .disabled(self.busy)
+                    .accessibility_label(format!("{}{}", act.label(), p.title()))
+                    .disabled(self.busy || !self.checked.is_empty())
+                    .when(!self.checked.is_empty(), |b| {
+                        b.tooltip("清空批量选择后可单独操作")
+                    })
                     .on_click(cx.listener(move |this, _, w, cx| this.confirm(act.clone(), w, cx))),
             );
             if !p.system && !smart {
@@ -938,26 +1077,25 @@ impl Desk {
                         .ghost()
                         .text_color(cx.theme().danger)
                         .label("卸载")
-                        .disabled(self.busy)
+                        .accessibility_label(format!("卸载{}", p.title()))
+                        .disabled(self.busy || !self.checked.is_empty())
+                        .when(!self.checked.is_empty(), |b| {
+                            b.tooltip("清空批量选择后可单独操作")
+                        })
                         .on_click(
                             cx.listener(move |this, _, w, cx| this.confirm(act.clone(), w, cx)),
                         ),
                 );
             }
-        } else {
-            buttons = buttons.child(div().text_xs().text_color(muted).child(
-                if self.profile.is_none() {
-                    "只读"
-                } else if smart {
-                    if hint.risk == Risk::Medium {
-                        "谨慎保留"
-                    } else {
-                        "建议保留"
-                    }
-                } else {
-                    "系统保护"
-                },
-            ));
+        } else if !smart {
+            let why = if self.profile.is_none() {
+                "仅查看"
+            } else if self.facts.protected.contains(&id) || analysis::critical(&id) {
+                "受保护"
+            } else {
+                "仅查看"
+            };
+            buttons = buttons.child(div().text_xs().text_color(muted).child(why));
         }
         let meta = if p.name.is_empty() {
             if p.version.is_empty() {
@@ -968,17 +1106,8 @@ impl Desk {
         } else {
             id.clone()
         };
-        h_flex()
+        list_ui::row(self.checked.contains(&id), self.options.height(smart), cx)
             .id(SharedString::from(format!("row-{id}")))
-            .w_full()
-            .h(rems(if smart { 4.75 } else { 3.75 }))
-            .px_5()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .hover(move |s| s.bg(background))
-            .when(self.checked.contains(&id), |r| {
-                r.bg(cx.theme().info.opacity(0.075))
-            })
             .child(self.row_check(p, cx))
             .child(
                 h_flex()
@@ -986,41 +1115,19 @@ impl Desk {
                     .min_w_0()
                     .gap_3()
                     .pr_3()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(p.title().to_owned()),
+                    .child(list_ui::identity(
+                        p.title(),
+                        &meta,
+                        (smart && !compact).then(|| {
+                            format!(
+                                "{}  ·  {}",
+                                self.facts.detail(p).map_or(hint.reason, |d| d.purpose),
+                                hint.activity
                             )
-                            .child(div().text_xs().text_color(muted).truncate().child(meta))
-                            .when(smart, |el| {
-                                el.child(div().text_xs().truncate().text_color(muted).child(
-                                    format!(
-                                        "{}  ·  {}",
-                                        hint.activity,
-                                        self.facts.detail(p).map_or(hint.reason, |d| d.purpose)
-                                    ),
-                                ))
-                            }),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("copy-{id}")))
-                            .disabled(self.busy)
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .tooltip(format!("复制包名  {id}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(id_copy.clone()));
-                                this.status = format!("已复制 {id_copy}");
-                                this.error = false;
-                                cx.notify();
-                            })),
-                    ),
+                        }),
+                        cx,
+                    ))
+                    .child(list_ui::package_copy(&id)),
             )
             .child(
                 v_flex()
@@ -1036,7 +1143,31 @@ impl Desk {
                             })
                             .child(if smart { hint.risk.text() } else { kind }),
                     )
-                    .when(p.batch > 0, |e| {
+                    .when(smart, |e| {
+                        e.child(
+                            div()
+                                .text_xs()
+                                .text_color(if self.suggest(p) {
+                                    workspace::accent(cx)
+                                } else {
+                                    muted
+                                })
+                                .child(if off {
+                                    "无需停用"
+                                } else if self.suggest(p) {
+                                    "可考虑"
+                                } else if self.facts.protected.contains(&id)
+                                    || analysis::critical(&id)
+                                {
+                                    "受保护"
+                                } else if !p.can_change() {
+                                    "仅查看"
+                                } else {
+                                    "建议保留"
+                                }),
+                        )
+                    })
+                    .when(!smart && p.batch > 0, |e| {
                         e.child(
                             div()
                                 .text_xs()
@@ -1102,8 +1233,17 @@ impl Render for Desk {
                     .outline()
                     .icon(IconName::Plus)
                     .label("安装 APK…")
-                    .tooltip("选择文件，或将单个 APK 拖入窗口")
-                    .disabled(self.busy || self.data.is_none() || self.profile.is_none())
+                    .tooltip(if self.checked.is_empty() {
+                        "选择文件，或将单个 APK 拖入窗口"
+                    } else {
+                        "清空批量选择后可安装 APK"
+                    })
+                    .disabled(
+                        self.busy
+                            || self.data.is_none()
+                            || self.profile.is_none()
+                            || !self.checked.is_empty(),
+                    )
                     .on_click(cx.listener(|this, _, w, cx| this.choose_file(true, w, cx))),
             )
         });
@@ -1115,13 +1255,9 @@ impl Render for Desk {
             .text_color(muted)
             .text_xs()
             .child(self.check_header(cx))
-            .child(div().flex_1().child(if self.filter == Filter::Smart {
-                "应用 / 包名 / 用途"
-            } else {
-                "应用 / 包名"
-            }))
+            .child(self.options.heading(self.busy, cx, Self::set_options))
             .child(div().w(rems(5.5)).child(if self.filter == Filter::Smart {
-                "停用风险"
+                "风险 / 建议"
             } else {
                 "类型"
             }))
@@ -1138,11 +1274,10 @@ impl Render for Desk {
                 ("设备尚未就绪", self.status.as_str())
             } else if self.filter == Filter::Review && self.changed_count() == 0 {
                 ("未发现重新启用的应用", "当前没有需要重新停用的应用。")
-            } else if self.only_suggested && self.search.read(cx).value().is_empty() {
-                (
-                    "当前场景暂无建议",
-                    "选择「显示全部」查看所有应用的风险和用途。",
-                )
+            } else if self.options.choice == Choice::Suggested
+                && self.search.read(cx).value().is_empty()
+            {
+                ("当前场景暂无建议", "选择「全部」查看所有应用的风险和用途。")
             } else {
                 ("没有匹配的应用", "请更换关键词或筛选条件。")
             };
@@ -1181,6 +1316,15 @@ impl Render for Desk {
             (!snapshot && self.data.is_some() && !self.batch_running).then_some(&self.search),
             cx,
         )
+        .when(!self.busy && !self.checked.is_empty(), |el| {
+            el.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                if ev.keystroke.key == "escape" && !w.has_active_dialog(cx) {
+                    cx.stop_propagation();
+                    this.checked.clear();
+                    this.refilter(false, cx);
+                }
+            }))
+        })
         .on_drop(cx.listener(Self::drop_apk))
         .child(self.sidebar(cx))
         .child(
