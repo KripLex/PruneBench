@@ -8,9 +8,9 @@
 
 **[下载 Windows x64 版](https://github.com/KripLex/PruneBench/releases/latest/download/PruneBench-Windows-x64.zip)** · [发布说明与校验值](https://github.com/KripLex/PruneBench/releases/latest) · [使用指南](docs/guide.md) · [编译与测试](docs/build.md)
 
-![剪枝台的 Android 智能精简页面，展示阅读场景下的应用用途、停用风险和建议](assets/prunebench-smart-debloat.jpg)
+![剪枝台的 Android 智能精简页面，展示阅读场景下的应用用途、停用风险和建议](assets/prunebench-smart-debloat.png)
 
-*图为 v0.3.0 的「智能精简」页面，使用演示数据。*
+*图为 v0.3.0 的「智能精简」页面，使用演示数据。* [查看原图（1920 × 1245）](assets/prunebench-smart-debloat.png?raw=true)
 
 ## 快速开始
 
