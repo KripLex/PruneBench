@@ -1,7 +1,7 @@
 [package]
 name = "PruneBench"
 description = "剪枝台 PruneBench · Android 与 HarmonyOS 应用管理"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 
 [build-dependencies]
