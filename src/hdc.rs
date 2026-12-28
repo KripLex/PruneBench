@@ -6,7 +6,6 @@ pub(crate) mod store;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -92,25 +91,15 @@ impl Bundle {
 
 #[derive(Clone)]
 pub(super) struct Hap {
-    staging: Arc<tempfile::TempDir>,
+    staging: Arc<crate::package_manifest::Staged>,
     pub id: String,
     pub source: PathBuf,
     pub version: u64,
 }
 impl Hap {
     pub fn prepare(source: PathBuf) -> Outcome<Self> {
-        if !source.is_file()
-            || !source
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("hap"))
-        {
-            return Err("请选择单个签名 HAP 文件。".into());
-        }
-        // Inspect and install the same private copy, even if the original is replaced.
-        let staging = Arc::new(tempfile::tempdir().map_err(|e| e.to_string())?);
-        let path = staging.path().join("entry.hap");
-        fs::copy(&source, &path).map_err(|e| e.to_string())?;
-        let (id, version) = manifest(&path)?;
+        let staging = crate::package_manifest::Staged::prepare(&source, "hap")?;
+        let (id, version) = manifest(&staging.path)?;
         Ok(Self {
             staging,
             source,
@@ -469,8 +458,9 @@ impl Hdc {
                 ))
             }
             Action::Install(hap) => {
-                let path = hap.staging.path().join("entry.hap");
-                if ids.contains(&hap.id) || manifest(&path)? != (hap.id.clone(), hap.version) {
+                hap.staging.verify()?;
+                let path = &hap.staging.path;
+                if ids.contains(&hap.id) || manifest(path)? != (hap.id.clone(), hap.version) {
                     return Err("目标应用已存在或 HAP 已更改，未执行安装。".into());
                 }
                 let mut cmd = self.command(&t.serial)?;
@@ -560,6 +550,7 @@ fn success(out: &str, expected: &str) -> Outcome<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn strict_transports_and_packages() {
         assert_eq!(targets("TEST USB Connected localhost hdc\nOTHER USB Offline localhost hdc\n10.0.0.1:5555 TCP Connected localhost hdc").unwrap(),["TEST","10.0.0.1:5555"]);

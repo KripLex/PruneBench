@@ -71,22 +71,38 @@ impl Profile {
             .with_file_name("snapshots")
             .join(profile.path.file_name().unwrap())
             .with_extension("json");
-        let bytes = fs::read(&first).map_err(|e| format!("无法核实首次快照。{e}"))?;
+        let bytes = crate::integrity::read(&first, crate::integrity::SNAPSHOT)
+            .map_err(|e| format!("无法核实首次快照。{e}"))?;
+        crate::integrity::check(&first, &bytes, false)?;
         profile.baseline = Some((first, bytes.into()));
         Ok(profile)
     }
     pub(crate) fn check(&self) -> Outcome<()> {
-        let raw = fs::read_to_string(&self.path).map_err(|e| format!("无法核实设备档案。{e}"))?;
+        let raw =
+            crate::integrity::text(&self.path).map_err(|e| format!("无法核实设备档案。{e}"))?;
         let mut lines = raw.lines();
         if lines.next().and_then(|s| s.strip_prefix("DD1 ")) != Some(self.boot_id.as_str())
             || !lines.eq(self.expected.iter().map(String::as_str))
         {
             return Err("设备档案已变化，请刷新后重新确认。".into());
         }
-        if let Some((path, original)) = &self.baseline
-            && fs::read(path).as_deref().ok() != Some(original.as_ref())
-        {
-            return Err("首次快照缺失或已变化，请核对后刷新。".into());
+        if let Some((path, original)) = &self.baseline {
+            if crate::integrity::read(path, crate::integrity::SNAPSHOT)
+                .as_deref()
+                .ok()
+                != Some(original.as_ref())
+            {
+                return Err("首次快照缺失或已变化，请核对后刷新。".into());
+            }
+            crate::integrity::check(path, original, false)?;
+            let migration = path.with_added_extension("migration");
+            if migration.try_exists().map_err(|e| e.to_string())?
+                || crate::integrity::evidence(&migration)?
+            {
+                let bytes =
+                    crate::integrity::read(&migration, 1024 * 1024).map_err(|e| e.to_string())?;
+                crate::integrity::check(&migration, &bytes, false)?;
+            }
         }
         Ok(())
     }
@@ -109,7 +125,7 @@ impl Profile {
             path,
             ..Default::default()
         };
-        let first = match fs::read_to_string(&state.path) {
+        let first = match crate::integrity::text(&state.path) {
             Ok(raw) => {
                 let mut lines = raw.lines();
                 state.boot_id = lines
@@ -465,6 +481,7 @@ mod tests {
         let mut p = load().unwrap();
         let baseline = dir.path().join("first.json");
         fs::write(&baseline, b"initial").unwrap();
+        crate::integrity::check(&baseline, b"initial", true).unwrap();
         p.baseline = Some((baseline.clone(), std::sync::Arc::from(&b"initial"[..])));
         let locked = p.reserve().unwrap();
         assert!(p.reserve().is_err());

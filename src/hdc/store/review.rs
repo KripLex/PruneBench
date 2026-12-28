@@ -96,7 +96,7 @@ impl Store {
     }
     fn uptime_status(&self, current: Uptime, checking: bool) -> &'static str {
         let path = self.dir.join("uptime.json");
-        let previous = match fs::read(&path) {
+        let previous = match crate::integrity::read(&path, 64 * 1024) {
             Ok(bytes) => match serde_json::from_slice::<Uptime>(&bytes) {
                 Ok(p) if p.seconds >= 0 && p.observed > 0 => Some(p),
                 _ => return "运行时间记录异常",
@@ -148,7 +148,7 @@ impl Store {
             return "启动标识不可用";
         }
         let path = self.dir.join("boot.txt");
-        let prior = fs::read_to_string(&path).unwrap_or_default();
+        let prior = crate::integrity::text(&path).unwrap_or_default();
         if prior.trim() == id {
             return "启动标识未变";
         }

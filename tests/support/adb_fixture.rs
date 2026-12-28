@@ -6,6 +6,12 @@ mod catalog;
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let mut a = args.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+    match a.as_slice() {
+        ["large-out"] => return print!("{}", "a".repeat(2 * 1024 * 1024 + 1)),
+        ["large-err"] => return eprint!("{}", "b".repeat(1024 * 1024 + 1)),
+        ["sleep"] => return std::thread::sleep(std::time::Duration::from_secs(3)),
+        _ => {}
+    }
     if a == ["devices", "-l"] {
         println!("List of devices attached\nTEST_01 device model:Test_Pad transport_id:1");
         return;
@@ -19,7 +25,8 @@ fn main() {
     let marker = |pkg: &str| root.join(format!("off-{pkg}"));
     match a.as_slice() {
         ["install", "-r", "--user", "10", path] => {
-            assert!(path.ends_with("demo app.apk"));
+            assert!(path.ends_with("entry.apk"));
+            assert!(fs::read(path).unwrap().starts_with(b"PK"));
             fs::write(&installed, "ok").unwrap();
             println!("Success");
         }
@@ -133,7 +140,7 @@ fn main() {
                 println!("package:com.huawei.calendar");
             }
             if *flag != "-d" && installed.exists() {
-                println!("package:com.example.demo");
+                println!("package:com.example.demo versionCode:42");
             }
         }
         [

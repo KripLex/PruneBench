@@ -136,7 +136,7 @@ impl Saved {
         )
     }
     fn read(path: &Path, baseline: &str) -> Result<Option<Self>, String> {
-        let raw = match std::fs::read(path) {
+        let raw = match crate::integrity::read(path, 1024 * 1024) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("摘要读取失败。{e}")),

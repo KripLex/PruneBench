@@ -163,8 +163,8 @@ pub(super) fn sidebar(hdc: bool, switch: Button, cx: &App) -> Div {
                     Button::new("appearance")
                         .ghost()
                         .icon(Glyph::Settings)
-                        .accessibility_label("外观与快捷键")
-                        .tooltip("外观与快捷键  Ctrl+,")
+                        .accessibility_label("外观、工具信任与快捷键")
+                        .tooltip("外观、工具信任与快捷键  Ctrl+,")
                         .on_click(|_, w, cx| appearance::open(w, cx)),
                 ),
         )

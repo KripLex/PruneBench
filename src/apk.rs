@@ -48,7 +48,7 @@ fn pool_string(b: &[u8], i: usize) -> Option<String> {
     }
 }
 
-fn manifest(b: &[u8]) -> Option<String> {
+fn manifest(b: &[u8]) -> Option<(String, Option<u64>)> {
     if word(b, 0)? != 3 {
         return None;
     }
@@ -73,16 +73,36 @@ fn manifest(b: &[u8]) -> Option<String> {
                 if step < 20 {
                     return None;
                 }
+                let (mut package, mut low, mut high) = (None, None, None);
                 for ix in 0..word(chunk, ext + 12)? {
                     let a = start + ix * step;
-                    if dword(chunk, a)? == 0xffff_ffff
-                        && pool_string(pool, dword(chunk, a + 4)?)? == "package"
-                        && *chunk.get(a + 15)? == 3
+                    let ns = dword(chunk, a)?;
+                    let name = pool_string(pool, dword(chunk, a + 4)?)?;
+                    let ty = *chunk.get(a + 15)?;
+                    let value = dword(chunk, a + 16)?;
+                    if ns == 0xffff_ffff && name == "package" && ty == 3 {
+                        if package.is_some() {
+                            return None;
+                        }
+                        package = Some(pool_string(pool, value)?);
+                    } else if matches!(name.as_str(), "versionCode" | "versionCodeMajor")
+                        && ns != 0xffff_ffff
+                        && pool_string(pool, ns)? == "http://schemas.android.com/apk/res/android"
                     {
-                        return pool_string(pool, dword(chunk, a + 16)?);
+                        if !matches!(ty, 0x10 | 0x11) {
+                            return None;
+                        }
+                        let field = if name == "versionCode" {
+                            &mut low
+                        } else {
+                            &mut high
+                        };
+                        if field.replace(value as u64).is_some() {
+                            return None;
+                        }
                     }
                 }
-                return None;
+                return Some((package?, low.map(|v| v | (high.unwrap_or(0) << 32))));
             }
             _ => {}
         }
@@ -91,7 +111,17 @@ fn manifest(b: &[u8]) -> Option<String> {
     None
 }
 
-pub(crate) fn inspect(path: &Path) -> Result<String, String> {
+#[derive(Clone, Debug)]
+pub(crate) struct Apk {
+    pub file: std::sync::Arc<crate::package_manifest::Staged>,
+    pub version: Option<u64>,
+}
+pub(crate) fn prepare(path: &Path) -> Result<(Apk, String), String> {
+    let file = crate::package_manifest::Staged::prepare(path, "apk")?;
+    let (id, version) = inspect(&file.path)?;
+    Ok((Apk { file, version }, id))
+}
+pub(crate) fn inspect(path: &Path) -> Result<(String, Option<u64>), String> {
     if !path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("apk"))
@@ -100,7 +130,7 @@ pub(crate) fn inspect(path: &Path) -> Result<String, String> {
     }
     let xml = crate::package_manifest::read(path, "APK", "AndroidManifest.xml")?;
     manifest(&xml)
-        .filter(|s| super::adb::valid_package(s))
+        .filter(|(s, _)| super::adb::valid_package(s))
         .ok_or_else(|| "无法确认 APK 包名，请检查文件。".into())
 }
 

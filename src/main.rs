@@ -13,6 +13,7 @@ mod list_ui;
 mod matepad;
 mod package_manifest;
 use list_ui::Choice;
+mod integrity;
 mod panels;
 mod smart_ui;
 mod snapshot_ui;
@@ -268,19 +269,19 @@ impl Desk {
         if self.busy {
             return;
         }
-        if manual.is_none() && self.bridge.is_some() {
-            self.refresh(None, cx);
+        if manual.is_none() && self.bridge.as_ref().is_some_and(|b| b.0.approved()) {
+            self.refresh(None, window, cx);
             return;
         }
         self.start("正在检查 ADB 工具…", cx);
         cx.spawn_in(window, async move |weak, cx| {
             let result = tool::connect(tool::Kind::Adb, manual, cx).await;
-            weak.update(cx, |this, cx| match result {
+            weak.update_in(cx, |this, window, cx| match result {
                 Ok(tool) => {
                     this.bridge = Some(Bridge::new(tool));
                     this.selected = None;
                     this.busy = false;
-                    this.refresh(None, cx);
+                    this.refresh(None, window, cx);
                 }
                 Err(e) => this.finish(e, true, cx),
             })
@@ -288,7 +289,7 @@ impl Desk {
         })
         .detach();
     }
-    fn refresh(&mut self, wanted: Option<Device>, cx: &mut Context<Self>) {
+    fn refresh(&mut self, wanted: Option<Device>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -355,8 +356,38 @@ impl Desk {
                 .transpose();
             Ok::<_, String>((list, current, result))
         });
-        cx.spawn(async move |weak, cx| {
-            let outcome = job.await;
+        cx.spawn_in(window, async move |weak, cx| {
+            let mut outcome = job.await;
+            if let Ok((_, _, Ok(Some((_, profile, _, original, _))))) = &mut outcome
+                && let Some(migration) = original.pending.take()
+                && profile.is_ok()
+                && weak
+                    .update(cx, |this, _| !this.cancelled())
+                    .unwrap_or(false)
+            {
+                let detail = format!(
+                    "{}\n来源 · {}\n将调整还原基准中的 {} 项应用状态。仅导入可信备份，不修改设备。",
+                    original.identity(),
+                    migration.source.display(),
+                    migration.changes.len()
+                );
+                if let Ok(answer) = cx.update(|w, cx| {
+                    w.prompt(
+                        PromptLevel::Warning,
+                        "导入旧版精简记录？",
+                        Some(&detail),
+                        &[
+                            PromptButton::Cancel("暂不导入".into()),
+                            PromptButton::new("确认导入"),
+                        ],
+                        cx,
+                    )
+                }) && matches!(answer.await, Ok(1))
+                    && let Err(e) = migration.accept(original)
+                {
+                    *profile = Err(e);
+                }
+            }
             weak.update(cx, move |this, cx| {
                 if this.cancelled() {
                     this.finish(
@@ -465,7 +496,7 @@ impl Desk {
         cx.spawn_in(window, async move |weak, cx| {
             let result = cx
                 .background_spawn(async move {
-                    apk::inspect(&path).map(|id| Operation::Install(path, id))
+                    apk::prepare(&path).map(|(apk, id)| Operation::Install(apk, id))
                 })
                 .await;
             weak.update_in(cx, move |this, w, cx| match result {
@@ -505,7 +536,7 @@ impl Desk {
             let result = match res {
                 Ok(Some(path)) if install => {
                     cx.background_spawn(async move {
-                        apk::inspect(&path).map(|package| Some((path, Some(package))))
+                        apk::prepare(&path).map(|package| Some((path, Some(package))))
                     })
                     .await
                 }
@@ -518,10 +549,10 @@ impl Desk {
                 match result {
                     Ok(None) => this.finish("已取消选择", false, cx),
                     Err(e) => this.finish(e, true, cx),
-                    Ok(Some((path, Some(package)))) => {
+                    Ok(Some((_, Some((apk, package))))) => {
                         this.status = "已读取 APK 清单".into();
                         cx.notify();
-                        this.confirm(Operation::Install(path, package), window, cx);
+                        this.confirm(Operation::Install(apk, package), window, cx);
                     }
                     Ok(Some((path, None))) => this.connect_adb(Some(path), window, cx),
                 }
@@ -619,11 +650,17 @@ impl Desk {
             effect,
             device: format!("Android · {model} · {} · 用户 {user}", dev.serial),
             source: if let Operation::Install(path, _) = &op {
-                Some(path.clone())
+                Some(path.file.source.clone())
             } else {
                 None
             },
-            notice: notice.into(),
+            notice: match &op {
+                Operation::Install(apk, _) => match apk.version {
+                    Some(v) => format!("目标版本代码 {v}。{notice}"),
+                    None => format!("清单未提供可核实的版本代码。{notice}"),
+                },
+                _ => notice.into(),
+            },
         };
         let action = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, w, cx| {
@@ -866,7 +903,7 @@ impl Desk {
                             ],
                         );
                     } else {
-                        this.refresh(Some(device.clone()), cx)
+                        this.refresh(Some(device.clone()), w, cx)
                     }
                 })),
             );

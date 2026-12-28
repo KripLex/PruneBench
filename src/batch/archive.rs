@@ -167,7 +167,15 @@ impl Profile {
     }
     pub fn archive(&self) -> Outcome<Archive> {
         match fs::File::open(self.history_path()) {
-            Ok(f) => Archive::read(BufReader::new(f)),
+            Ok(f) => {
+                if f.metadata().map_err(|e| e.to_string())?.len() > crate::integrity::HISTORY {
+                    return Err("操作历史超过 64 MiB，请先备份归档。".into());
+                }
+                Archive::read(BufReader::new(std::io::Read::take(
+                    f,
+                    crate::integrity::HISTORY + 1,
+                )))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Archive::default()),
             Err(e) => Err(format!("操作历史读取失败。{e}")),
         }

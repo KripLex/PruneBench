@@ -1,4 +1,5 @@
 //! Only an approved, pinned tool can create commands for the device transports.
+mod details;
 #[cfg(test)]
 mod tests;
 
@@ -41,6 +42,7 @@ impl Kind {
             Self::Hdc => "hdc.exe",
         }
     }
+    #[cfg(test)]
     fn companions(self) -> &'static [&'static str] {
         match self {
             Self::Adb => &["AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll"],
@@ -189,7 +191,7 @@ fn check_exe(f: &mut File) -> io::Result<()> {
     f.rewind()
 }
 
-fn digest(f: &mut File) -> io::Result<String> {
+pub(crate) fn digest(f: &mut File) -> io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = [0; 32768];
     loop {
@@ -251,15 +253,11 @@ impl Candidate {
         };
         let sha256 = pin(&path, true).map_err(|e| format!("无法验证 {}，{e}", kind.exe()))?;
         let mut libraries = vec![];
-        for &name in kind.companions() {
-            let dll = path.with_file_name(name);
-            if present(&dll)? {
-                local_path(&dll, name)?;
-                libraries.push((
-                    name.into(),
-                    pin(&dll, false).map_err(|e| format!("无法验证 {name}，{e}"))?,
-                ));
-            }
+        for name in library_names(&path)? {
+            let dll = path.with_file_name(&name);
+            local_path(&dll, &name)?;
+            let hash = pin(&dll, false).map_err(|e| format!("无法验证 {name}，{e}"))?;
+            libraries.push((name, hash));
         }
         Ok(Self {
             kind,
@@ -274,7 +272,7 @@ impl Candidate {
     }
 
     fn trusted(&self, store: &Path) -> bool {
-        fs::read(store)
+        crate::integrity::read(store, 1024 * 1024)
             .ok()
             .and_then(|s| serde_json::from_slice::<Record>(&s).ok())
             .as_ref()
@@ -285,7 +283,7 @@ impl Candidate {
         if !confirmed {
             return Err(format!("已取消使用 {}，刷新可重新检查。", self.kind.name()));
         }
-        let tool = Tool(Arc::new(self));
+        let tool = Tool(Arc::new(self), Some(store.to_owned()));
         tool.verify()?;
         let save = || -> io::Result<()> {
             let dir = store.parent().unwrap();
@@ -301,16 +299,54 @@ impl Candidate {
     }
 }
 
-fn present(path: &Path) -> Outcome<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.to_string()),
+fn library_names(exe: &Path) -> Outcome<Vec<String>> {
+    let mut names = Vec::new();
+    let dir = exe.parent().ok_or("工具目录不可用")?;
+    let invalid = || "请将调试工具放在独立的 SDK 目录中。".to_string();
+    if dir.parent().is_none()
+        || !matches!(fs::symlink_metadata(exe.with_extension("exe.local")),Err(e) if e.kind()==io::ErrorKind::NotFound)
+    {
+        return Err(invalid());
     }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            if names.len() >= 256 {
+                return Err(invalid());
+            }
+            names.push(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+            );
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn system_directory() -> Outcome<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 512];
+    // SAFETY: buf is writable up to the supplied UTF-16 capacity.
+    let n = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("无法定位 Windows 系统目录。".into());
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
 }
 
 #[derive(Clone)]
-pub(crate) struct Tool(Arc<Candidate>);
+pub(crate) struct Tool(Arc<Candidate>, Option<PathBuf>);
 impl Tool {
     pub(crate) fn path(&self) -> &Path {
         &self.0.record.path
@@ -337,29 +373,71 @@ impl Tool {
             Ok(())
         };
         check(self.path(), candidate.kind.exe())?;
-        for &name in candidate.kind.companions() {
-            let path = self.path().with_file_name(name);
-            let expected = candidate.record.libraries.iter().any(|(n, _)| n == name);
-            if present(&path)? != expected {
-                return Err(changed());
-            }
-            if expected {
-                check(&path, name)?;
-            }
+        let names = library_names(self.path())?;
+        if !names
+            .iter()
+            .eq(candidate.record.libraries.iter().map(|(n, _)| n))
+        {
+            return Err(changed());
+        }
+        for name in names {
+            check(&self.path().with_file_name(&name), &name)?;
         }
         Ok(())
     }
 
+    pub(crate) fn approved(&self) -> bool {
+        self.1.as_ref().is_none_or(|p| self.0.trusted(p))
+    }
     pub(crate) fn command(&self) -> Outcome<Command> {
+        if !self.approved() {
+            return Err("工具信任已撤销或记录已改变，请刷新重新确认。".into());
+        }
         self.verify()?;
         let mut cmd = Command::new(self.path());
-        cmd.current_dir(self.path().parent().unwrap());
+        let dir = self.path().parent().unwrap();
+        let sys = system_directory()?;
+        let win = sys.parent().ok_or("无法定位 Windows 目录。")?;
+        cmd.current_dir(dir).env_clear();
+        for name in [
+            "USERPROFILE",
+            "USERNAME",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "PROGRAMDATA",
+            "TEMP",
+            "TMP",
+            "PATHEXT",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "ADB_VENDOR_KEYS",
+            "ANDROID_USER_HOME",
+            "ANDROID_SDK_HOME",
+            "ANDROID_HOME",
+            "ANDROID_SDK_ROOT",
+            "HDC_SERVER_PORT",
+            "ANDROID_ADB_SERVER_PORT",
+            "LANG",
+        ] {
+            if let Some(value) = env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd.env("SystemRoot", win)
+            .env("windir", win)
+            .env("ComSpec", sys.join("cmd.exe"))
+            .env(
+                "PATH",
+                env::join_paths([dir, sys.as_path(), win]).map_err(|e| e.to_string())?,
+            );
         Ok(cmd)
     }
 
     #[cfg(test)]
     pub(crate) fn fixture(kind: Kind, path: PathBuf) -> Self {
-        Self(Arc::new(Candidate::open(kind, path, "test").unwrap()))
+        Self(Arc::new(Candidate::open(kind, path, "test").unwrap()), None)
     }
     #[cfg(test)]
     pub(crate) fn saved(kind: Kind) -> Outcome<Self> {
@@ -368,7 +446,7 @@ impl Tool {
         if !candidate.trusted(&store) {
             return Err("请先在界面确认 SDK 工具。".into());
         }
-        Ok(Self(Arc::new(candidate)))
+        Ok(Self(Arc::new(candidate), Some(store)))
     }
 }
 
@@ -401,28 +479,93 @@ fn prompt_path(path: &Path) -> String {
     text
 }
 
+pub(crate) fn manage(kind: Kind, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    let saved = store_path(kind).ok().and_then(|path| {
+        let bytes = crate::integrity::read(&path, 1024 * 1024).ok()?;
+        let record: Record = serde_json::from_slice(&bytes).ok()?;
+        Some((path, bytes, record))
+    });
+    let Some((path, bytes, record)) = saved else {
+        let answer = w.prompt(
+            PromptLevel::Info,
+            &format!("{} 尚未保存有效的信任记录", kind.name()),
+            Some("连接对应设备时可重新确认。"),
+            &["关闭"],
+            cx,
+        );
+        w.spawn(cx, async move |_| {
+            let _ = answer.await;
+        })
+        .detach();
+        return;
+    };
+    let hash = record.sha256;
+    let detail = format!(
+        "{}\n\n程序 SHA-256\n{}\n\n已记录 {} 个 DLL。撤销后会阻止后续命令，请刷新重新确认。",
+        prompt_path(&record.path),
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("{}\n{}", &hash[..32], &hash[32..])
+        } else {
+            "记录异常".into()
+        },
+        record.libraries.len()
+    );
+    let answer = w.prompt(
+        PromptLevel::Warning,
+        &format!("{} 工具信任管理", kind.name()),
+        Some(&detail),
+        &[
+            PromptButton::Cancel("保留".into()),
+            PromptButton::new("撤销信任"),
+        ],
+        cx,
+    );
+    w.spawn(cx, async move |cx| {
+        if matches!(answer.await, Ok(1)) {
+            let msg = if crate::integrity::read(&path, 1024 * 1024).ok() == Some(bytes)
+                && fs::remove_file(&path).is_ok()
+            {
+                "已撤销，请刷新重新确认。"
+            } else {
+                "记录已变化或无法删除，请检查本机数据目录。"
+            };
+            if let Ok(rx) = cx.update(|w, cx| w.prompt(PromptLevel::Info, msg, None, &["关闭"], cx))
+            {
+                let _ = rx.await;
+            }
+        }
+    })
+    .detach();
+}
+
 pub(crate) async fn connect(
     kind: Kind,
     manual: Option<PathBuf>,
     cx: &mut AsyncWindowContext,
 ) -> Outcome<Tool> {
-    let (candidate, store, trusted) = cx
+    let (candidate, store, trusted, info) = cx
         .background_spawn(async move {
             let candidate = kind.discover(manual)?;
             let store = store_path(kind)?;
             let trusted = candidate.trusted(&store);
-            Ok::<_, String>((candidate, store, trusted))
+            let info = if trusted {
+                String::new()
+            } else {
+                details::describe(&candidate.record.path)
+            };
+            Ok::<_, String>((candidate, store, trusted, info))
         })
         .await?;
     if trusted {
-        return Ok(Tool(Arc::new(candidate)));
+        return Ok(Tool(Arc::new(candidate), Some(store)));
     }
     let msg = format!("是否信任并运行 {}？", kind.exe());
     let (first, last) = candidate.record.sha256.split_at(32);
     let detail = format!(
-        "首次使用或工具路径、文件已变化。请确认整个目录来自官方 SDK，来源不明请取消。\n\n来源 · {}\n{}\n\n程序 SHA-256\n{first}\n{last}\n\n确认后将记住此路径、程序和配套库的指纹。",
+        "首次使用或工具路径、文件已变化。请确认整个目录来自官方 SDK，来源不明请取消。\n\n来源 · {}\n{}\n{info}\n\n程序 SHA-256\n{first}\n{last}\n\n确认后记住此路径、程序及同目录 {} 个 DLL 的指纹。",
         candidate.source,
-        prompt_path(&candidate.record.path)
+        prompt_path(&candidate.record.path),
+        candidate.record.libraries.len()
     );
     let answer = cx
         .update(|window, cx| {

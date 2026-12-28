@@ -2,38 +2,50 @@ use super::adb::{Action, Bridge};
 use std::{fs, io::Write, path::Path, process::Command};
 
 fn android_manifest() -> Vec<u8> {
-    let mut pool = vec![0u8; 40];
+    let mut pool = vec![0u8; 48];
     pool[0] = 1;
     pool[2] = 28;
-    pool[8] = 3;
+    pool[8] = 5;
     pool[17] = 1;
-    pool[20] = 40;
-    for (i, s) in ["manifest", "package", "com.example.demo"]
-        .iter()
-        .enumerate()
+    pool[20] = 48;
+    for (i, s) in [
+        "manifest",
+        "package",
+        "com.example.demo",
+        "versionCode",
+        "http://schemas.android.com/apk/res/android",
+    ]
+    .iter()
+    .enumerate()
     {
-        pool[28 + 4 * i] = (pool.len() - 40) as u8;
+        pool[28 + 4 * i] = (pool.len() - 48) as u8;
         pool.extend([s.len() as u8, s.len() as u8]);
         pool.extend(s.bytes());
         pool.push(0);
     }
     pool[4] = pool.len() as u8;
-    let mut root = vec![0u8; 56];
+    let mut root = vec![0u8; 76];
     root[0..3].copy_from_slice(&[2, 1, 16]);
-    root[4] = 56;
+    root[4] = 76;
     root[24] = 20;
     root[26] = 20;
-    root[28] = 1;
+    root[28] = 2;
     root[36..40].fill(255);
     root[40] = 1;
     root[44] = 2;
     root[48] = 8;
     root[51] = 3;
     root[52] = 2;
+    root[56] = 4;
+    root[60] = 3;
+    root[68] = 8;
+    root[71] = 0x10;
+    root[72] = 42;
     let mut xml = vec![3, 0, 8, 0, 0, 0, 0, 0];
     xml.extend(pool);
     xml.extend(root);
-    xml[4] = xml.len() as u8;
+    let len = xml.len() as u32;
+    xml[4..8].copy_from_slice(&len.to_le_bytes());
     xml
 }
 
@@ -77,7 +89,7 @@ fn apk_and_hap_manifests_support_aligned_and_streamed_archives() {
                     writer.finish().unwrap();
                 }
             }
-            assert_eq!(crate::apk::inspect(&apk).unwrap(), "com.example.demo");
+            assert_eq!(crate::apk::inspect(&apk).unwrap().0, "com.example.demo");
             let package = crate::hdc::Hap::prepare(hap.clone()).unwrap();
             assert_eq!(package.id, "com.example.demo");
             assert_eq!(package.version, 42);
@@ -99,10 +111,35 @@ fn isolated_install_disable_enable_uninstall_flow() {
     );
     // A unique mock binary is always passed explicitly. Never discover a real device.
     let bridge = Bridge::new(crate::tool::Tool::fixture(crate::tool::Kind::Adb, mock));
+    let command = |arg: &str| {
+        let mut cmd = bridge.0.command().unwrap();
+        cmd.arg(arg);
+        cmd
+    };
+    for (arg, expected) in [("large-out", "标准输出"), ("large-err", "错误输出")] {
+        assert!(
+            crate::command::run(command(arg), 8)
+                .unwrap_err()
+                .contains(expected)
+        );
+    }
+    assert!(
+        crate::command::run_with_deadline(command("sleep"), 1)
+            .unwrap()
+            .is_none()
+    );
     let dev = bridge.devices().unwrap().remove(0);
     let apk = dir.path().join("demo app.apk");
     test_archive(&apk);
-    let id = crate::apk::inspect(&apk).unwrap();
+    let (apk, id) = crate::apk::prepare(&apk).unwrap();
+    assert_eq!(apk.version, Some(42));
+    assert!(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&apk.file.path)
+            .is_err()
+    );
+    fs::write(&apk.file.source, b"changed after confirmation").unwrap();
     // Block a real operation on the fixture until its lock state changes.
     let lock = dir.path().join("locked");
     let switched = dir.path().join("switched");
@@ -160,6 +197,10 @@ fn isolated_install_disable_enable_uninstall_flow() {
             .is_err()
     );
     assert!(run(Action::Install(apk.clone(), "com.other".into())).is_err());
+    let mut different = apk.clone();
+    different.version = Some(43);
+    assert!(run(Action::Install(different, id.clone())).is_err());
+    assert!(!dir.path().join("installed").exists());
     assert!(wait("resume").is_ok());
     let calendar = "com.huawei.calendar".to_owned();
     // A new install cannot silently turn into an overwrite between review and submit.

@@ -390,8 +390,58 @@ pub struct Original {
     pub apps: BTreeMap<String, (bool, bool, String)>,
     #[serde(default)]
     pub historical: bool,
+    #[serde(skip)]
+    pub(crate) pending: Option<Migration>,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Migration {
+    pub source: std::path::PathBuf,
+    dest: std::path::PathBuf,
+    pub changes: BTreeMap<String, bool>,
+}
+impl Migration {
+    pub fn accept(self, original: &mut Original) -> Outcome<()> {
+        let bytes = serde_json::to_vec(&self.changes).map_err(|e| e.to_string())?;
+        crate::integrity::create(&self.dest, &bytes)?;
+        crate::integrity::check(&self.dest, &bytes, true)?;
+        original.apply_legacy(self.changes);
+        Ok(())
+    }
 }
 impl Original {
+    fn apply_legacy(&mut self, changes: BTreeMap<String, bool>) {
+        for (id, off) in changes {
+            if crate::catalog::describe(&id).1 > 0
+                && let Some(p) = self.apps.get_mut(&id)
+            {
+                p.0 = off;
+                self.historical = true;
+            }
+        }
+    }
+    fn migration(&mut self, path: &Path, source: &Path) -> Outcome<()> {
+        let dest = path.with_added_extension("migration");
+        if dest.try_exists().map_err(|e| e.to_string())? || crate::integrity::evidence(&dest)? {
+            let bytes = crate::integrity::read(&dest, 1024 * 1024).map_err(|e| e.to_string())?;
+            crate::integrity::check(&dest, &bytes, false)?;
+            self.apply_legacy(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+        } else if source.is_file() {
+            let raw = crate::integrity::read(source, 1024 * 1024).map_err(|e| e.to_string())?;
+            let mut changes: BTreeMap<String, bool> =
+                serde_json::from_slice(&raw).map_err(|e| format!("旧版记录格式不正确。{e}"))?;
+            changes.retain(|id, off| {
+                crate::catalog::describe(id).1 > 0 && self.apps.get(id).is_some_and(|p| p.0 != *off)
+            });
+            if !changes.is_empty() {
+                self.pending = Some(Migration {
+                    source: source.to_owned(),
+                    dest,
+                    changes,
+                });
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn identity(&self) -> String {
         format!(
             "{} · {} · 用户 {} · API {}",
@@ -412,6 +462,7 @@ impl Original {
             if exists(&profile.with_extension("txt"))?
                 || exists(&profile.with_extension("jsonl"))?
                 || exists(&path.with_extension("created"))?
+                || crate::integrity::evidence(&path)?
             {
                 return Err(
                     "此设备已有档案但首次快照缺失。请从备份恢复原快照，未重建基准。".into(),
@@ -437,6 +488,7 @@ impl Original {
                     .map(|p| (p.id.clone(), (p.off, p.system, p.version.clone())))
                     .collect(),
                 historical: false,
+                pending: None,
             };
             let save = || -> std::io::Result<()> {
                 fs::create_dir_all(dir)?;
@@ -451,14 +503,20 @@ impl Original {
             };
             save().map_err(|e| format!("快照写入失败。{e}"))?;
         }
+        let bytes =
+            crate::integrity::read(&path, crate::integrity::SNAPSHOT).map_err(|e| e.to_string())?;
         let mut original: Self =
-            serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("快照损坏，已停止写入。{e}"))?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("快照损坏，已停止写入。{e}"))?;
         if original.serial != d.serial
             || original.model != s.model
             || original.user != s.user
             || original.facts.brand != f.brand
             || original.apps.is_empty()
+            || original
+                .apps
+                .keys()
+                .any(|id| !crate::adb::valid_package(id))
+            || original.historical
         {
             return Err("快照与设备不匹配。".into());
         }
@@ -471,21 +529,11 @@ impl Original {
                 Err(e) => return Err(format!("无法记录首次快照状态。{e}")),
             }
         }
-        // Optional migration from verified pre-0.3 records. Never infer a past state from the catalogue.
+        crate::integrity::check(&path, &bytes, true)?;
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
-            && let Ok(raw) = fs::read_to_string(parent.join("legacy").join(key))
         {
-            let prev: BTreeMap<String, bool> =
-                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            for (id, off) in prev {
-                if crate::catalog::describe(&id).1 > 0
-                    && let Some(p) = original.apps.get_mut(&id)
-                {
-                    p.0 = off;
-                    original.historical = true;
-                }
-            }
+            original.migration(&path, &parent.join("legacy").join(key))?;
         }
         Ok(original)
     }
@@ -633,6 +681,76 @@ mod tests {
         assert!(!first.exists());
         fs::write(&first, saved).unwrap();
         assert!(!Original::load(&dir, &dev, &s, &f).unwrap().apps["com.example.app"].0);
+    }
+    #[test]
+    #[ignore = "verify saved MatePad snapshot and migration using only a scratch directory"]
+    fn saved_snapshot_migration() {
+        let source = crate::app_paths::configured_path("TEST_SNAPSHOT").unwrap();
+        let legacy = crate::app_paths::configured_path("TEST_LEGACY").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(source.file_name().unwrap());
+        fs::copy(&source, &path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let saved: Original = serde_json::from_slice(&bytes).unwrap();
+        let device = Device {
+            serial: saved.serial.clone(),
+            model: saved.model.clone(),
+            state: "device".into(),
+        };
+        let snap = Snapshot {
+            model: saved.model.clone(),
+            user: saved.user,
+            ..Default::default()
+        };
+        let load = || Original::load(temp.path(), &device, &snap, &saved.facts);
+        let mut original = load().unwrap();
+        assert_eq!(original.apps, saved.apps);
+        original.migration(&path, &legacy).unwrap();
+        let pending = original.pending.take().unwrap();
+        assert_eq!(pending.changes.len(), 25);
+        pending.accept(&mut original).unwrap();
+        assert!(original.historical);
+        assert_eq!(load().unwrap().apps, original.apps);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+    #[test]
+    fn migration_requires_approval_and_is_not_replayed_from_external_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = Device {
+            serial: "A".into(),
+            model: "M".into(),
+            state: "device".into(),
+        };
+        let id = "com.huawei.compass";
+        let s = Snapshot {
+            model: "M".into(),
+            brand: "huawei".into(),
+            apps: vec![pkg(id)],
+            ..Default::default()
+        };
+        let f = Facts {
+            brand: s.brand.clone(),
+            ..Default::default()
+        };
+        let load = || Original::load(tmp.path(), &dev, &s, &f);
+        let mut original = load().unwrap();
+        let path = tmp.path().join("41-4d-0.json");
+        let source = tmp.path().join("old.json");
+        fs::write(
+            &source,
+            br#"{"com.huawei.compass":true,"unknown.app":true}"#,
+        )
+        .unwrap();
+        original.migration(&path, &source).unwrap();
+        assert!(!original.apps[id].0);
+        let pending = original.pending.take().unwrap();
+        assert_eq!(pending.changes.len(), 1);
+        fs::write(&source, b"{}").unwrap();
+        pending.accept(&mut original).unwrap();
+        assert!(load().unwrap().apps[id].0);
+        fs::write(path.with_added_extension("migration"), b"{}").unwrap();
+        assert!(load().is_err());
     }
     #[test]
     fn immutable_snapshots_are_isolated_and_bidirectional() {

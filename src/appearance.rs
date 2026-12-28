@@ -27,7 +27,7 @@ impl Global for Preferences {}
 
 impl Preferences {
     fn load(dir: &Path) -> Self {
-        let mut prefs: Self = std::fs::read(dir.join("appearance.json"))
+        let mut prefs: Self = crate::integrity::read(&dir.join("appearance.json"), 64 * 1024)
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default();
@@ -311,6 +311,21 @@ pub(super) fn open(w: &mut Window, cx: &mut App) {
                     .child(hint),
             )
             .child(
+                row("调试工具信任管理")
+                    .child(
+                        Button::new("manage-adb")
+                            .small()
+                            .label("ADB…")
+                            .on_click(|_, w, cx| tool::manage(tool::Kind::Adb, w, cx)),
+                    )
+                    .child(
+                        Button::new("manage-hdc")
+                            .small()
+                            .label("HDC…")
+                            .on_click(|_, w, cx| tool::manage(tool::Kind::Hdc, w, cx)),
+                    ),
+            )
+            .child(
                 div()
                     .border_t_1()
                     .border_color(t.border)
@@ -327,7 +342,7 @@ pub(super) fn open(w: &mut Window, cx: &mut App) {
                         ("退出搜索框或清空勾选", "Esc"),
                         ("操作历史 / 批量结果", "Ctrl + H  /  Ctrl + B"),
                         ("放大 / 缩小 / 重置", "Ctrl + 加号 / 减号 / 0"),
-                        ("外观与快捷键", "Ctrl + ,"),
+                        ("外观、工具信任与快捷键", "Ctrl + ,"),
                     ]
                     .into_iter()
                     .map(|(label, key)| {
@@ -341,7 +356,7 @@ pub(super) fn open(w: &mut Window, cx: &mut App) {
             );
         dialog
             .centered()
-            .title("外观与快捷键")
+            .title("外观、工具信任与快捷键")
             .width(w.rem_size() * 34.)
             .child(
                 div()

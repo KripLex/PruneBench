@@ -3,7 +3,7 @@ pub(crate) use crate::command::Outcome;
 use crate::command::handle_output;
 use crate::command::{run, run_with_deadline};
 use crate::{apk, catalog};
-use std::{collections::BTreeMap, path::PathBuf, process::Command};
+use std::{collections::BTreeMap, process::Command};
 const BAIDU: &str = "com.baidu.input_huawei";
 const IME: &str = "com.baidu.input_huawei/.ImeService";
 // An interactive vendor installer may present several separate confirmation screens.
@@ -61,7 +61,7 @@ pub(crate) struct Snapshot {
 }
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
-    Install(PathBuf, String),
+    Install(apk::Apk, String),
     Uninstall(String),
     Disable(String),
     Enable(String),
@@ -82,7 +82,10 @@ impl Action {
     }
     fn verify(&self, app: Option<&Package>) -> bool {
         match self {
-            Self::Install(..) => app.is_some(),
+            Self::Install(apk, _) => app.is_some_and(|p| {
+                apk.version
+                    .is_none_or(|v| p.version.parse::<u64>() == Ok(v))
+            }),
             Self::Uninstall(_) => app.is_none(),
             Self::Disable(_) => app.is_some_and(|p| p.off),
             Self::Enable(_) => app.is_some_and(|p| !p.off),
@@ -392,8 +395,10 @@ impl Bridge {
         };
         check_archive()?;
         let result = match action {
-            Action::Install(path, _) => {
-                if apk::inspect(path)? != id {
+            Action::Install(apk, _) => {
+                apk.file.verify()?;
+                let path = &apk.file.path;
+                if apk::inspect(path)? != (id.to_owned(), apk.version) {
                     return Err("文件包名发生变化，请重新选择。".into());
                 }
                 let mut c = self.command(d)?;
@@ -412,6 +417,9 @@ impl Bridge {
                             was_installed,
                             current.apps.iter().find(|p| p.id == id),
                         )?;
+                        if !action.verify(current.apps.iter().find(|p| p.id == id)) {
+                            return Err("安装版本未核实，请刷新。".into());
+                        }
                         return Ok(current);
                     }
                 }
@@ -451,7 +459,9 @@ impl Bridge {
             .map_err(|e| format!("已发送命令，复核失败。{e}"))?;
         if let Some(expected) = approved
             && !after.apps.iter().any(|p| {
-                p.id == expected.id && p.system == expected.system && p.version == expected.version
+                p.id == expected.id
+                    && p.system == expected.system
+                    && (matches!(action, Action::Install(..)) || p.version == expected.version)
             })
         {
             return Err("提交后应用版本或类型变化，结果未核实。".into());

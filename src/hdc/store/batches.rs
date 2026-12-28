@@ -8,11 +8,24 @@ mod tests {
     #[ignore = "read-only audit of the eight-row wireless HDC regression archive"]
     fn saved_wireless_archive() {
         let dir = crate::app_paths::configured_path("HDC_ARCHIVE").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        for file in [
+            "first.json",
+            "history.jsonl",
+            "preview.json",
+            "first.json.sha256",
+            "first.json.sealed",
+        ] {
+            if dir.join(file).exists() {
+                fs::copy(dir.join(file), temp.path().join(file)).unwrap();
+            }
+        }
+        let dir = temp.path().to_owned();
         let path = dir.join("first.json");
         let b: Baseline = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let store = Store {
             dir: dir.clone(),
-            first: Arc::new(Store::read(&path, &b.target).unwrap()),
+            first: Arc::new(Store::read(&path, &b.target, true).unwrap()),
             position: None,
         };
         store.check(&b.target).unwrap();

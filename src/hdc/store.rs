@@ -212,8 +212,9 @@ impl Store {
             t.user
         ))
     }
-    fn read(path: &Path, t: &Target) -> Outcome<Baseline> {
-        let bytes = fs::read(path).map_err(|e| format!("首次快照读取失败。{e}"))?;
+    fn read(path: &Path, t: &Target, enroll: bool) -> Outcome<Baseline> {
+        let bytes = crate::integrity::read(path, crate::integrity::SNAPSHOT)
+            .map_err(|e| format!("首次快照读取失败。{e}"))?;
         let first: Baseline =
             serde_json::from_slice(&bytes).map_err(|e| format!("首次快照损坏，已保留原件。{e}"))?;
         if first.schema != 1
@@ -224,6 +225,7 @@ impl Store {
         {
             return Err("首次快照格式异常或与当前设备、用户不符。".into());
         }
+        crate::integrity::check(path, &bytes, enroll)?;
         Ok(first)
     }
     pub(super) fn load_at(
@@ -242,7 +244,7 @@ impl Store {
             if !complete {
                 return Err("首次连接需要完整扫描，未保存不完整的快照。请刷新后再操作。".into());
             }
-            if dir.join("history.jsonl").is_file() {
+            if dir.join("history.jsonl").is_file() || crate::integrity::evidence(&path)? {
                 return Err("存在操作历史但首次快照缺失，请从本机备份恢复 first.json。".into());
             }
             let baseline = Baseline::capture(&t.archive(), apps, software)?;
@@ -261,7 +263,7 @@ impl Store {
         }
         Ok(Self {
             position: None,
-            first: Arc::new(Self::read(&path, t)?),
+            first: Arc::new(Self::read(&path, t, true)?),
             dir,
         })
     }
@@ -303,7 +305,7 @@ impl Store {
         self.first.target == t.archive()
     }
     pub fn check(&self, t: &Target) -> Outcome<()> {
-        if !self.matches(t) || Self::read(&self.dir.join("first.json"), t)? != *self.first {
+        if !self.matches(t) || Self::read(&self.dir.join("first.json"), t, false)? != *self.first {
             return Err("首次快照已变化或设备不符，请重新连接并核对。".into());
         }
         Ok(())
@@ -343,9 +345,15 @@ impl Store {
         Self::read_records(&file)
     }
     fn read_records(file: &fs::File) -> Outcome<History> {
+        if file.metadata().map_err(|e| e.to_string())?.len() > crate::integrity::HISTORY {
+            return Err("操作历史超过 64 MiB，请先备份归档。".into());
+        }
         let mut history = History::default();
         // Split bytes first: a torn UTF-8 character must not hide later records.
-        for (i, line) in BufReader::new(file).split(b'\n').enumerate() {
+        for (i, line) in BufReader::new(file.take(crate::integrity::HISTORY + 1))
+            .split(b'\n')
+            .enumerate()
+        {
             let line = line.map_err(|e| format!("历史读取失败。{e}"))?;
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
@@ -575,6 +583,10 @@ mod tests {
             assert!(s.check(&other).is_err());
         }
         let file = s.folder().join("first.json");
+        let mut valid = serde_json::from_slice::<Baseline>(&fs::read(&file).unwrap()).unwrap();
+        valid.created = "changed".into();
+        fs::write(&file, serde_json::to_vec(&valid).unwrap()).unwrap();
+        assert!(open(&[app("b")], true).is_err());
         fs::write(&file, "invalid").unwrap();
         assert!(open(&[app("b")], true).is_err());
         assert!(s.check(&t).is_err());

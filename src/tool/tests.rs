@@ -149,6 +149,33 @@ fn approval_is_bound_to_path_exe_and_companion_hashes() {
 }
 
 #[test]
+fn revocation_and_unlisted_dll_changes_stop_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = fixture(tmp.path(), Kind::Adb);
+    let store = tmp.path().join("approval.json");
+    let tool = Kind::Adb
+        .discover(Some(exe))
+        .unwrap()
+        .approve(&store, true)
+        .unwrap();
+    let cmd = tool.command().unwrap();
+    let path = cmd
+        .get_envs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(env::split_paths(path).count(), 3);
+    let dll = tmp.path().join("extra.DLL");
+    fs::write(&dll, b"sample").unwrap();
+    assert!(tool.command().is_err());
+    fs::remove_file(dll).unwrap();
+    assert!(tool.command().is_ok());
+    fs::remove_file(store).unwrap();
+    assert!(tool.command().is_err());
+}
+
+#[test]
 fn commands_pin_files_use_sdk_workdir_and_recheck_new_dlls() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path(), Kind::Adb);
