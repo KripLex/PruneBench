@@ -11,8 +11,10 @@ dependencies = [
  "jiff 0.2.46",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "wait-timeout",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

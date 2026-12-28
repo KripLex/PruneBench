@@ -9,10 +9,12 @@ cargo build --locked
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets --no-deps -- -D warnings
-cargo build --release --locked
+pwsh -NoProfile -File ./scripts/build-release.ps1
 ```
 
-开发构建生成 `target/debug/PruneBench.exe`。Windows x64 正式发行包使用 `cargo build --release --locked` 生成的 `target/release/PruneBench.exe`。v0.3.0 未进行代码签名。
+开发构建生成 `target/debug/PruneBench.exe`。制作 Windows x64 发行包请使用 PowerShell 7.3 或更新版本运行上面的脚本，已缓存依赖时可追加 `-Offline`。普通 Cargo 构建仅供本地开发，可能包含本机编译路径。
+
+脚本锁定依赖版本，在 `target/portable` 中构建，重映射工程、用户目录、Cargo 与 Rust 工具链路径，关闭最终链接的调试信息。打包只包含程序、文档和指定图片。脚本重新打开 ZIP，逐项检查本机路径、PDB 引用和程序校验值。校验通过后将 EXE、ZIP 和 SHA-256 校验文件写入 `dist/hardened`。这些文件未进行代码签名。脚本不会发布到 GitHub。
 
 ## 源码导览
 
@@ -20,6 +22,7 @@ cargo build --release --locked
 - src/app_paths.rs 统一处理新旧数据目录和环境变量。
 - src/list_ui.rs 提供两端共用的设备信息、列表密度、排序、场景和建议筛选。
 - src/main.rs 负责窗口、筛选、确认对话框、异步调度和会话记录。
+- src/tool.rs 统一检查 ADB 和 HDC 来源、路径、程序及配套库指纹，管理本机确认记录。
 - src/command.rs 负责调试工具的进程、输出和超时。src/adb.rs 负责 Android 设备发现、操作保护和结果复核。
 - src/hdc.rs 负责鸿蒙设备、应用清单、HAP 解析和操作复核。src/hdc/recovery.rs 负责手机设置导航、恢复按钮定位和恢复结果核验。src/harmony_ui.rs 管理鸿蒙页面、分批扫描和确认流程。src/harmony_ui/multi.rs 负责多选、批量执行与结果明细。
 - src/hdc/catalog.rs 收录鸿蒙包名、用途、风险和场景规则，src/hdc/smart.rs 负责采样与评估，src/harmony_ui/smart.rs 负责智能精简列表和详情。

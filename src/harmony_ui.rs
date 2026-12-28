@@ -269,14 +269,15 @@ impl Harmony {
         }
         self.apps.clear();
         self.devices.clear();
-        self.status = "正在查找已授权的 HDC 设备…".into();
+        self.bridge = None;
+        self.status = "正在检查 HDC 工具与授权设备…".into();
         self.filter(true, cx);
         cx.spawn_in(window, async move |weak, cx| {
             let mut comparison = None;
             let result = async {
+                let h = Hdc(crate::tool::connect(crate::tool::Kind::Hdc, None, cx).await?);
                 let (bridge, devices) = cx
                     .background_spawn(async move {
-                        let h = Hdc::find()?;
                         let devices = h.devices()?;
                         Ok::<_, String>((h, devices))
                     })
@@ -697,7 +698,7 @@ impl Harmony {
                     .update(cx, |desk, cx| {
                         desk.harmony = None;
                         w.focus(&desk.focus, cx);
-                        desk.refresh(None, cx);
+                        desk.connect_adb(None, w, cx);
                         cx.notify()
                     })
                     .ok();
@@ -1185,7 +1186,9 @@ impl Render for Harmony {
                     }),
             );
         let failed_scan = self.error && self.target.is_none() && !self.scanning;
-        let body = if failed_scan {
+        let body = if failed_scan && self.bridge.is_none() {
+            workspace::empty("HDC 尚未连接", &self.status, cx).into_any_element()
+        } else if failed_scan {
             workspace::empty("扫描未完成，已清除未核验的清单", &self.status, cx).into_any_element()
         } else if snapshot {
             self.snapshot_page(cx)

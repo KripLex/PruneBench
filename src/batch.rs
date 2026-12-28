@@ -555,7 +555,7 @@ mod tests {
     fn live_runner_against_isolated_fixture() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let mock = root.join("test-batch.exe");
+        let mock = root.join("adb.exe");
         assert!(
             std::process::Command::new("rustc")
                 .args(["--edition=2024", "tests/support/adb_fixture.rs", "-o"])
@@ -565,7 +565,8 @@ mod tests {
                 .success()
         );
         fs::write(root.join("batch-demo"), "").unwrap();
-        let bridge = crate::adb::Bridge::new(mock);
+        let bridge =
+            crate::adb::Bridge::new(crate::tool::Tool::fixture(crate::tool::Kind::Adb, mock));
         let device = bridge.devices().unwrap().remove(0);
         bridge.ensure_ready(&device).unwrap();
         let snap = bridge.scan(&device).unwrap();

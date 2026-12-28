@@ -328,7 +328,7 @@ impl Hdc {
         self.input(t, &format!("swipe {x} {from} {x} {to} 1000"))
     }
     fn start_settings(&self, t: &Target) -> Result<(), StepError> {
-        let mut cmd = self.command(&t.serial);
+        let mut cmd = self.command(&t.serial)?;
         cmd.args([
             "shell",
             "aa start -b com.huawei.hmos.settings -a com.huawei.hmos.settings.MainAbility",

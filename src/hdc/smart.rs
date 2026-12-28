@@ -186,7 +186,9 @@ impl Facts {
 impl Hdc {
     pub(crate) fn sample(&self, t: &Target, apps: &[Bundle], complete: bool) -> Facts {
         let query = |arg: &str, timeout| {
-            let mut cmd = self.command(&t.serial);
+            let Ok(mut cmd) = self.command(&t.serial) else {
+                return String::new();
+            };
             cmd.args(["shell", arg]);
             run(cmd, timeout).unwrap_or_default()
         };

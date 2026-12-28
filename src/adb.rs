@@ -3,7 +3,7 @@ pub(crate) use crate::command::Outcome;
 use crate::command::handle_output;
 use crate::command::{run, run_with_deadline};
 use crate::{apk, catalog};
-use std::{collections::BTreeMap, env, path::PathBuf, process::Command};
+use std::{collections::BTreeMap, path::PathBuf, process::Command};
 const BAIDU: &str = "com.baidu.input_huawei";
 const IME: &str = "com.baidu.input_huawei/.ImeService";
 // An interactive vendor installer may present several separate confirmation screens.
@@ -99,29 +99,9 @@ pub(crate) fn valid_package(id: &str) -> bool {
         })
 }
 
-pub(crate) fn find_adb() -> Option<PathBuf> {
-    let mut paths = Vec::new();
-    paths.extend(crate::app_paths::configured_path("ADB"));
-    if let Ok(exe) = env::current_exe() {
-        paths.push(exe.with_file_name("adb.exe"));
-    }
-    for var in ["ANDROID_SDK_ROOT", "ANDROID_HOME"] {
-        if let Some(p) = env::var_os(var) {
-            paths.push(PathBuf::from(p).join("platform-tools/adb.exe"));
-        }
-    }
-    if let Some(p) = env::var_os("LOCALAPPDATA") {
-        paths.push(PathBuf::from(p).join("Android/Sdk/platform-tools/adb.exe"));
-    }
-    paths.push(PathBuf::from(r"C:\Android\Sdk\platform-tools\adb.exe"));
-    if let Some(p) = env::var_os("PATH") {
-        paths.extend(
-            env::split_paths(&p)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join("adb.exe")),
-        );
-    }
-    paths.into_iter().find(|p| p.is_absolute() && p.is_file())
+#[cfg(test)]
+pub(crate) fn find_adb() -> Outcome<crate::tool::Tool> {
+    crate::tool::Tool::saved(crate::tool::Kind::Adb)
 }
 
 fn parse_devices(s: &str) -> Vec<Device> {
@@ -191,24 +171,24 @@ fn check_late_install(was_present: bool, current: Option<&Package>) -> Outcome<(
 
 pub(crate) mod progress;
 #[derive(Clone)]
-pub(crate) struct Bridge(pub(crate) PathBuf, pub(crate) progress::Progress);
+pub(crate) struct Bridge(pub(crate) crate::tool::Tool, pub(crate) progress::Progress);
 impl Bridge {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: crate::tool::Tool) -> Self {
         Self(path, Default::default())
     }
     pub(crate) fn devices(&self) -> Outcome<Vec<Device>> {
-        let mut c = Command::new(&self.0);
+        let mut c = self.0.command()?;
         c.args(["devices", "-l"]);
         run(c, 18).map(|s| parse_devices(&s))
     }
-    fn command(&self, device: &Device) -> Command {
-        let mut c = Command::new(&self.0);
+    fn command(&self, device: &Device) -> Outcome<Command> {
+        let mut c = self.0.command()?;
         c.args(["-s", &device.serial]);
-        c
+        Ok(c)
     }
     pub(crate) fn shell(&self, d: &Device, args: &[&str]) -> Outcome<String> {
         self.1.check()?;
-        let mut c = self.command(d);
+        let mut c = self.command(d)?;
         c.arg("shell").args(args);
         run(c, 25)
     }
@@ -416,7 +396,7 @@ impl Bridge {
                 if apk::inspect(path)? != id {
                     return Err("文件包名发生变化，请重新选择。".into());
                 }
-                let mut c = self.command(d);
+                let mut c = self.command(d)?;
                 c.args(["install", "-r", "--user", &u]).arg(path);
                 match run_with_deadline(c, INSTALL_WAIT_SECONDS)? {
                     Some(message) => message,

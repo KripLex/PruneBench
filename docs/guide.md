@@ -6,7 +6,13 @@
 
 将 Windows x64 发行包完整解压到可信目录，运行 `PruneBench.exe`。如果 Windows 提示缺少 `VCRUNTIME140.dll`，请安装微软提供的 [Visual C++ v14 可再发行程序包（x64）](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist/) 后重试。
 
-若已连接设备但列表为空，先确认调试工具可用。Android 使用 `adb devices -l`，HarmonyOS 使用 `hdc list targets -v`。设备显示未授权时，请解锁并在设备端核对授权提示。设备在线后回到剪枝台，按 F5 刷新。
+首次使用 ADB 或 HDC 时，请核对弹窗中的来源、完整路径和程序 SHA-256。请仅信任从官方 SDK 获取并保存在可信目录中的工具。指纹用于识别文件变化，无法证明发布者身份。点「取消」或按 Esc 不会运行该工具，可按 F5 重试。
+
+程序只接受本机磁盘上名为 `adb.exe` 或 `hdc.exe` 的完整路径，会拒绝相对路径、网络路径、符号链接和目录联接。显式指定的工具不可用时，先修正或清除相应环境变量并重启程序。手动选择 ADB 可覆盖本次会话的路径。
+
+确认后，剪枝台在本机数据目录保存 `trusted-ADB.json` 或 `trusted-HDC.json`。更换路径、更新程序或变更受检查的配套 DLL 后须重新确认。更新 SDK 前请先退出剪枝台。要撤销确认，请退出后删除对应的确认文件，设备档案不受影响。
+
+若已连接设备但列表为空，先使用已核对的 SDK 工具检查设备列表。Android 使用 `adb devices -l`，HarmonyOS 使用 `hdc list targets -v`。设备显示未授权时，请解锁并在设备端核对授权提示。设备在线后回到剪枝台，按 F5 刷新。
 
 ## 安装包检查
 
@@ -66,7 +72,7 @@
 
 ## HarmonyOS
 
-用数据线连接手机，开启开发者选项中的 USB 调试并在手机上授权。也可事先用 hdc tconn 连接已授权的无线调试 IPv4 地址与端口。无线档案与 USB 档案独立，按 IP、系统设置安装时间、型号及用户区分，端口变化不影响匹配。打开 PruneBench.exe，点「HarmonyOS」。多台设备在线时请选择目标。工具使用 DevEco Studio 的 [HDC](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/hdc/)，不需要手机助手的 HDB。可用环境变量 `PRUNEBENCH_HDC` 指定可信 hdc.exe 的完整路径，或把 SDK 的 toolchains 加入 PATH。程序也检查 C 盘 HarmonyOS 和 Program Files\Huawei 下的 DevEco Studio 默认 SDK 目录。
+用数据线连接手机，开启开发者选项中的 USB 调试并在手机上授权。也可事先用 hdc tconn 连接已授权的无线调试 IPv4 地址与端口。无线档案与 USB 档案独立，按 IP、系统设置安装时间、型号及用户区分，端口变化不影响匹配。打开 PruneBench.exe，点「HarmonyOS」。多台设备在线时请选择目标。工具使用 DevEco Studio 的 [HDC](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/hdc/)，不需要手机助手的 HDB。可用环境变量 `PRUNEBENCH_HDC` 指定可信 hdc.exe 的完整路径，或把 SDK 的 toolchains 加入 PATH。未指定工具时，程序先检查 C 盘 HarmonyOS 和 Program Files\Huawei 下的 DevEco Studio 默认 SDK 目录，再检查 PATH。
 
 ### 智能精简
 
@@ -141,7 +147,7 @@ cargo test --locked hdc::recovery::tests::usb_recovery_list -- --ignored --nocap
 
 1. 打开 PruneBench.exe，连接已开启 USB 调试的设备。请确认你信任这台电脑后再在设备上允许调试。
 2. 点「刷新」。多台设备同时在线时，用左栏选择目标，确认型号、序列号和 Android 用户编号。重启、插拔、换用户或在设备上更改应用后需要再次刷新。
-3. 请安装 Android SDK Platform-Tools。程序依次检查 PRUNEBENCH_ADB 环境变量、程序同目录、ANDROID_SDK_ROOT、ANDROID_HOME、用户默认 SDK、C:\Android\Sdk 和 PATH。也可以在左下角为本次会话选择可信的 adb.exe。请将程序放在可信目录。
+3. 请安装 Android SDK Platform-Tools。程序依次检查 PRUNEBENCH_ADB 环境变量、ANDROID_SDK_ROOT、ANDROID_HOME、用户默认 SDK、C:\Android\Sdk 和 PATH。也可以在左下角为本次会话选择可信的 adb.exe。请将程序放在可信目录。
 4. 需要排查时打开左下角「会话日志…」，查看当前使用的 ADB 路径以及最近 40 条会话消息。会话消息退出后清空，操作历史和批量结果另存本机。
 
 ### Android 扫描进度与解锁等待

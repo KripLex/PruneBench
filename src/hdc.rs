@@ -6,14 +6,14 @@ pub(crate) mod store;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
 };
 
 #[derive(Clone)]
-pub(super) struct Hdc(PathBuf);
+pub(super) struct Hdc(pub(super) crate::tool::Tool);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub(super) struct Target {
@@ -244,43 +244,22 @@ fn targets(out: &str) -> Outcome<Vec<String>> {
 }
 
 impl Hdc {
+    #[cfg(test)]
     pub fn find() -> Outcome<Self> {
-        let mut paths = vec![];
-        paths.extend(crate::app_paths::configured_path("HDC"));
-        if let Some(path) = env::var_os("PATH") {
-            paths.extend(
-                env::split_paths(&path)
-                    .filter(|p| p.is_absolute())
-                    .map(|p| p.join("hdc.exe")),
-            )
-        }
-        for root in [
-            r"C:\HarmonyOS\DevEco Studio",
-            r"C:\Program Files\Huawei\DevEco Studio",
-        ] {
-            paths.push(Path::new(root).join("sdk/default/openharmony/toolchains/hdc.exe"));
-        }
-        paths
-            .into_iter()
-            .find(|p| p.is_absolute() && p.is_file())
-            .map(Self)
-            .ok_or(
-                "找不到 hdc.exe，请将 DevEco Studio 的 toolchains 加入 PATH 或设置 PRUNEBENCH_HDC。"
-                    .into(),
-            )
+        crate::tool::Tool::saved(crate::tool::Kind::Hdc).map(Self)
     }
     pub fn devices(&self) -> Outcome<Vec<String>> {
-        let mut cmd = Command::new(&self.0);
+        let mut cmd = self.0.command()?;
         cmd.args(["list", "targets", "-v"]);
         targets(&run(cmd, 18)?)
     }
-    fn command(&self, serial: &str) -> Command {
-        let mut cmd = Command::new(&self.0);
+    fn command(&self, serial: &str) -> Outcome<Command> {
+        let mut cmd = self.0.command()?;
         cmd.args(["-t", serial]);
-        cmd
+        Ok(cmd)
     }
     fn shell(&self, serial: &str, s: &str) -> Outcome<String> {
-        let mut cmd = self.command(serial);
+        let mut cmd = self.command(serial)?;
         cmd.args(["shell", s]);
         run(cmd, 60)
     }
@@ -494,7 +473,7 @@ impl Hdc {
                 if ids.contains(&hap.id) || manifest(&path)? != (hap.id.clone(), hap.version) {
                     return Err("目标应用已存在或 HAP 已更改，未执行安装。".into());
                 }
-                let mut cmd = self.command(&t.serial);
+                let mut cmd = self.command(&t.serial)?;
                 cmd.arg("install").arg(format!("-u {}", t.user)).arg(path);
                 success(&run(cmd, 600)?, "install bundle successfully")?;
                 if !self.verify(t)?.contains(&hap.id) {
@@ -618,7 +597,7 @@ mod tests {
     fn simulated_device() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
-        let mock = dir.path().join("hdc_fixture.exe");
+        let mock = dir.path().join("hdc.exe");
         assert!(
             Command::new("rustc")
                 .args(["--edition=2024", "tests/support/hdc_fixture.rs", "-o"])
@@ -627,7 +606,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let h = Hdc(mock);
+        let h = Hdc(crate::tool::Tool::fixture(crate::tool::Kind::Hdc, mock));
         let (t, apps) = h.list("TEST123").unwrap();
         let mut b = apps[0].clone();
         assert_eq!(b.label, "Calculator");

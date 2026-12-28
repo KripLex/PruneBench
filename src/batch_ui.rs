@@ -21,7 +21,7 @@ impl Desk {
         self.options.choice = Choice::All;
         self.refilter(true, cx);
         if matches!(filter, Filter::Review | Filter::Smart) {
-            self.refresh(None, cx);
+            self.connect_adb(None, window, cx);
         }
     }
 

@@ -88,7 +88,7 @@ fn apk_and_hap_manifests_support_aligned_and_streamed_archives() {
 #[test]
 fn isolated_install_disable_enable_uninstall_flow() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = dir.path().join("fixture.exe");
+    let mock = dir.path().join("adb.exe");
     assert!(
         Command::new("rustc")
             .args(["--edition=2024", "tests/support/adb_fixture.rs", "-o"])
@@ -98,7 +98,7 @@ fn isolated_install_disable_enable_uninstall_flow() {
             .success()
     );
     // A unique mock binary is always passed explicitly. Never discover a real device.
-    let bridge = Bridge::new(mock);
+    let bridge = Bridge::new(crate::tool::Tool::fixture(crate::tool::Kind::Adb, mock));
     let dev = bridge.devices().unwrap().remove(0);
     let apk = dir.path().join("demo app.apk");
     test_archive(&apk);

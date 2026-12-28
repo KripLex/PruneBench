@@ -16,6 +16,7 @@ use list_ui::Choice;
 mod panels;
 mod smart_ui;
 mod snapshot_ui;
+mod tool;
 mod workspace;
 use analysis::{Facts, Original, Risk, assess};
 mod apk;
@@ -134,7 +135,7 @@ impl Desk {
         let mut view = Self {
             focus,
             harmony: None,
-            bridge: adb::find_adb().map(Bridge::new),
+            bridge: None,
             devices: vec![],
             selected: None,
             data: None,
@@ -161,7 +162,7 @@ impl Desk {
             status: String::new(),
             history: vec![],
         };
-        view.refresh(None, cx);
+        view.connect_adb(None, window, cx);
         view
     }
     fn apps(&self) -> &[Package] {
@@ -258,12 +259,38 @@ impl Desk {
         self.history.truncate(40);
         cx.notify();
     }
-    fn refresh(&mut self, wanted: Option<Device>, cx: &mut Context<Self>) {
+    fn connect_adb(
+        &mut self,
+        manual: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
-        if self.bridge.is_none() {
-            self.bridge = adb::find_adb().map(Bridge::new);
+        if manual.is_none() && self.bridge.is_some() {
+            self.refresh(None, cx);
+            return;
+        }
+        self.start("正在检查 ADB 工具…", cx);
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = tool::connect(tool::Kind::Adb, manual, cx).await;
+            weak.update(cx, |this, cx| match result {
+                Ok(tool) => {
+                    this.bridge = Some(Bridge::new(tool));
+                    this.selected = None;
+                    this.busy = false;
+                    this.refresh(None, cx);
+                }
+                Err(e) => this.finish(e, true, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+    fn refresh(&mut self, wanted: Option<Device>, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
         }
         let Some(bridge) = self.bridge.clone() else {
             self.finish(
@@ -496,19 +523,7 @@ impl Desk {
                         cx.notify();
                         this.confirm(Operation::Install(path, package), window, cx);
                     }
-                    Ok(Some((path, None))) => {
-                        if path
-                            .file_name()
-                            .is_some_and(|n| n.eq_ignore_ascii_case("adb.exe"))
-                            && path.is_file()
-                        {
-                            this.bridge = Some(Bridge::new(path));
-                            this.selected = None;
-                            this.refresh(None, cx);
-                        } else {
-                            this.finish("请选择名为 adb.exe 的程序。", true, cx);
-                        }
-                    }
+                    Ok(Some((path, None))) => this.connect_adb(Some(path), window, cx),
                 }
             })
             .ok();
@@ -732,7 +747,7 @@ impl Desk {
         let path = self
             .bridge
             .as_ref()
-            .map(|b| b.0.display().to_string())
+            .map(|b| b.0.path().display().to_string())
             .unwrap_or_default();
         window.open_dialog(cx, move |dialog, w, cx| {
             dialog
@@ -982,7 +997,7 @@ impl Desk {
                         .tooltip(
                             self.bridge
                                 .as_ref()
-                                .map(|b| b.0.display().to_string())
+                                .map(|b| b.0.path().display().to_string())
                                 .unwrap_or_else(|| "选择 adb.exe".into()),
                         )
                         .on_click(cx.listener(|this, _, w, cx| this.choose_file(false, w, cx))),
@@ -1215,7 +1230,7 @@ impl Desk {
             return;
         }
         match key {
-            Shortcut::Refresh => self.refresh(None, cx),
+            Shortcut::Refresh => self.connect_adb(None, w, cx),
             Shortcut::Archive(batches) => self.open_archive(batches, w, cx),
             Shortcut::Select if self.filter != Filter::Snapshot && self.data.is_some() => {
                 self.checked.extend(self.selectable());
@@ -1262,7 +1277,7 @@ impl Render for Desk {
                 .label("刷新")
                 .loading(self.busy)
                 .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| this.refresh(None, cx))),
+                .on_click(cx.listener(|this, _, w, cx| this.connect_adb(None, w, cx))),
         )
         .when(!snapshot && self.data.is_some(), |v| {
             v.child(
